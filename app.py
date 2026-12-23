@@ -268,7 +268,7 @@ def display_table(df, height=None):
         df,
         use_container_width=True,
         hide_index=True,
-        height=height,
+        height=height if isinstance(height, int) and height > 0 else 500,
     )
 
 
