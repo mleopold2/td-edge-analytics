@@ -1,34 +1,32 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import requests
-import pyarrow.parquet as pq
 import math
-import json
 import hashlib
-
-from io import BytesIO
 from datetime import datetime, timezone
-from pathlib import Path
+from io import BytesIO
+
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
+
+try:
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.pipeline import make_pipeline
+
+    ML_AVAILABLE = True
+except ImportError:
+    ML_AVAILABLE = False
+
 
 # ============================================================
-# TD EDGE ANALYTICS
-# VERSION 12.0
-# ADVANCED STATISTICAL RESEARCH EDITION
-#
-# Complete standalone app.py replacement.
-# Uses free nflverse data.
-# Historical sportsbook odds must be imported manually.
-# Prediction storage is session-based unless a writable
-# persistent storage location is configured.
-# New models require independent historical validation.
+# TD EDGE ANALYTICS 20.0
 # ============================================================
 
-VERSION = "12.0"
+VERSION = "20.0"
 
 BASE_URL = (
-    "https://github.com/nflverse/"
-    "nflverse-data/releases/download/"
+    "https://github.com/nflverse/nflverse-data/releases/download/"
 )
 
 SCHEDULE_URL = (
@@ -45,26 +43,57 @@ MARKETS = [
     "3+ TD",
 ]
 
-MODELS = [
+CORE_MODELS = [
     "Season Probability",
-    "V6 Probability",
+    "Recent Probability",
     "Usage Probability",
     "V7 Probability",
-    "Consensus Probability",
-    "Weighted Consensus",
     "Workload Model",
-    "Adaptive Consensus",
-    "Adaptive Calibrated",
+    "Weighted Consensus",
 ]
 
-BASE_MODELS = MODELS[:7]
+MODELS = CORE_MODELS + [
+    "Logistic Regression",
+    "Gradient Boosting",
+    "Machine Learning Ensemble",
+    "Adaptive Consensus",
+    "Calibrated Consensus",
+]
 
-MARKET_DEFAULTS = {
-    "Anytime TD": "Weighted Consensus",
-    "First TD": "Usage Probability",
-    "2+ TD": "Weighted Consensus Hybrid",
-    "3+ TD": "Weighted Consensus Hybrid",
+DEFAULT_MODELS = {
+    "Anytime TD": "Workload Model",
+    "First TD": "Weighted Consensus",
+    "2+ TD": "Weighted Consensus",
+    "3+ TD": "Weighted Consensus",
 }
+
+FEATURES = [
+    "Games",
+    "Season TD Rate",
+    "Recent TD Rate",
+    "Carries Per Game",
+    "Targets Per Game",
+    "Recent Carries Per Game",
+    "Recent Targets Per Game",
+    "Red Zone Per Game",
+    "Goal Line Per Game",
+    "Recent Red Zone Per Game",
+    "Recent Goal Line Per Game",
+    "Opportunity Share",
+    "Red Zone Share",
+    "Goal Line Share",
+    "Defense Factor",
+    "Expected TDs",
+    "Projected Team Points",
+    "Historical 2TD Rate",
+    "Historical 3TD Rate",
+    "Historical First TD Rate",
+    "QB",
+    "RB",
+    "WR",
+    "TE",
+    "FB",
+]
 
 PAGES = [
     "Dashboard",
@@ -77,6 +106,8 @@ PAGES = [
     "Multiple Touchdowns",
     "Team Scoring Projections",
     "Model Agreement",
+    "Confidence Grades",
+    "Game Simulation Lab",
     "Player Analytics",
     "Recent Performance",
     "Red Zone Report",
@@ -86,6 +117,7 @@ PAGES = [
     "Breakout Detector",
     "ATD Calculator",
     "Historical Backtesting",
+    "Machine Learning Lab",
     "Calibration Lab",
     "Position Model Analysis",
     "Independent Holdout Test",
@@ -99,7 +131,7 @@ PAGES = [
 ]
 
 st.set_page_config(
-    page_title="TD Edge Analytics 12.0",
+    page_title="TD Edge Analytics 20.0",
     page_icon="🏈",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -108,29 +140,24 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    .block-container {
-        padding-top: 2rem;
-        padding-bottom: 3rem;
-    }
     .hero {
-        background: linear-gradient(
-            115deg, #101827, #1d395d
-        );
-        color: white;
-        padding: 32px;
+        background: linear-gradient(120deg,#101827,#203c60);
+        padding: 30px;
         border-radius: 12px;
-        margin-bottom: 24px;
+        color: white;
+        margin-bottom: 22px;
     }
     .hero h1 {
         color: white;
-        margin-bottom: 12px;
+        margin: 0;
+        font-size: 36px;
     }
     .hero p {
-        color: #dce6f5;
-        margin-bottom: 0;
+        color: #dbeafe;
+        margin-top: 15px;
     }
-    div[data-testid="stMetric"] {
-        border: 1px solid #8993a3;
+    [data-testid="stMetric"] {
+        border: 1px solid #9ca3af;
         border-radius: 10px;
         padding: 15px;
     }
@@ -139,32 +166,17 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+
 # ============================================================
 # GENERAL UTILITIES
 # ============================================================
 
-def clamp(value, low=0.000001, high=0.999999):
-    return max(low, min(high, float(value)))
+def clip_probability(p):
+    return np.clip(p, 0.000001, 0.999999)
 
 
-def safe_float(value, default=0.0):
-    try:
-        value = float(value)
-        if not math.isfinite(value):
-            return default
-        return value
-    except Exception:
-        return default
-
-
-def safe_div(numerator, denominator, default=0.0):
-    if denominator == 0:
-        return default
-    return numerator / denominator
-
-
-def fair_odds(probability):
-    p = clamp(probability)
+def fair_odds(p):
+    p = float(clip_probability(p))
 
     if p >= 0.5:
         return int(round(-100 * p / (1 - p)))
@@ -173,185 +185,192 @@ def fair_odds(probability):
 
 
 def implied_probability(odds):
-    odds = safe_float(odds)
+    try:
+        odds = float(odds)
+    except (ValueError, TypeError):
+        return np.nan
 
-    if odds >= 100:
-        return 100 / (odds + 100)
+    if not np.isfinite(odds) or abs(odds) < 100:
+        return np.nan
 
-    if odds <= -100:
+    if odds < 0:
         return abs(odds) / (abs(odds) + 100)
 
-    return np.nan
+    return 100 / (odds + 100)
 
 
 def decimal_odds(odds):
-    odds = safe_float(odds)
+    p = implied_probability(odds)
 
-    if odds >= 100:
-        return 1 + odds / 100
+    if not np.isfinite(p):
+        return np.nan
 
-    if odds <= -100:
-        return 1 + 100 / abs(odds)
-
-    return np.nan
+    return 1 / p
 
 
 def expected_value(probability, odds):
-    d = decimal_odds(odds)
+    decimal = decimal_odds(odds)
 
-    if pd.isna(d):
+    if not np.isfinite(decimal):
         return np.nan
 
-    return probability * d - 1
+    return probability * decimal - 1
 
 
 def poisson_tail(probability, count):
-    p = clamp(probability)
-    lam = -math.log(1 - p)
+    probability = clip_probability(probability)
 
-    cumulative = sum(
-        math.exp(-lam)
-        * lam ** k
-        / math.factorial(k)
-        for k in range(count)
-    )
+    lam = -np.log1p(-probability)
 
-    return clamp(1 - cumulative)
+    cumulative = np.zeros_like(lam, dtype=float)
 
+    for k in range(count):
+        cumulative += np.exp(-lam) * lam ** k / math.factorial(k)
 
-def normalized_name(value):
-    return "".join(
-        character.lower()
-        for character in str(value)
-        if character.isalnum()
-    )
+    return np.clip(1 - cumulative, 0, 1)
 
 
-def normalize_team(value):
+def safe_divide(a, b):
+    return a / b if b else 0.0
+
+
+def normalize_team(team):
     aliases = {
         "JAC": "JAX",
-        "STL": "LA",
-        "LAR": "LA",
+        "LA": "LAR",
+        "STL": "LAR",
         "OAK": "LV",
         "SD": "LAC",
         "WSH": "WAS",
     }
 
-    value = str(value).strip().upper()
+    team = str(team).upper()
 
-    return aliases.get(value, value)
-
-
-def add_numeric_columns(frame, columns):
-    frame = frame.copy()
-
-    for column in columns:
-        if column not in frame.columns:
-            frame[column] = 0
-
-        frame[column] = pd.to_numeric(
-            frame[column],
-            errors="coerce",
-        ).fillna(0)
-
-    return frame
+    return aliases.get(team, team)
 
 
-def export_csv(frame, filename, key=None):
+def download_csv(df, filename, key=None):
     st.download_button(
         "Export CSV",
-        frame.to_csv(index=False).encode("utf-8"),
+        df.to_csv(index=False).encode("utf-8"),
         filename,
         "text/csv",
         key=key,
     )
 
 
-def show_table(frame, filename=None, key=None):
-    if frame is None or frame.empty:
-        st.info("No matching records are available.")
+def display_table(df, height=None):
+    if df is None or df.empty:
+        st.info("No matching records.")
         return
 
     st.dataframe(
-        frame,
+        df,
         use_container_width=True,
         hide_index=True,
+        height=height,
     )
 
-    if filename:
-        export_csv(frame, filename, key)
 
-
-def probability_display(frame, columns):
-    result = frame.copy()
-
+def numeric_columns(df, columns):
     for column in columns:
-        if column in result.columns:
-            result[column] = (
-                result[column] * 100
-            ).round(3)
+        if column not in df.columns:
+            df[column] = 0
 
-    return result
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce",
+        ).fillna(0)
 
-
-def brier_score(actual, predicted):
-    a = np.asarray(actual, dtype=float)
-    p = np.asarray(predicted, dtype=float)
-
-    return float(np.mean((p - a) ** 2))
+    return df
 
 
-def log_loss(actual, predicted):
-    a = np.asarray(actual, dtype=float)
-
-    p = np.clip(
-        np.asarray(predicted, dtype=float),
-        0.000001,
-        0.999999,
-    )
-
-    return float(
-        -np.mean(
-            a * np.log(p)
-            + (1 - a) * np.log(1 - p)
-        )
-    )
+def probability_column(market, model):
+    return f"{market} | {model}"
 
 
-def wilson_interval(successes, observations, z=1.96):
-    if observations <= 0:
-        return 0.0, 1.0
+def actual_column(market):
+    return f"Actual | {market}"
 
-    p = successes / observations
 
-    denominator = 1 + z * z / observations
+def market_count(market):
+    if market == "2+ TD":
+        return 2
+
+    if market == "3+ TD":
+        return 3
+
+    return 1
+
+
+def model_metrics(y, p):
+    y = np.asarray(y, dtype=float)
+    p = np.asarray(p, dtype=float)
+
+    valid = np.isfinite(y) & np.isfinite(p)
+
+    y = y[valid]
+    p = clip_probability(p[valid])
+
+    if not len(y):
+        return {
+            "Brier Score": np.nan,
+            "Log Loss": np.nan,
+            "Average Prediction %": np.nan,
+            "Actual TD Rate %": np.nan,
+            "Bias (pp)": np.nan,
+            "Observations": 0,
+            "Positive Outcomes": 0,
+        }
+
+    return {
+        "Brier Score": np.mean((p - y) ** 2),
+        "Log Loss": -np.mean(
+            y * np.log(p)
+            + (1 - y) * np.log(1 - p)
+        ),
+        "Average Prediction %": p.mean() * 100,
+        "Actual TD Rate %": y.mean() * 100,
+        "Bias (pp)": (p.mean() - y.mean()) * 100,
+        "Observations": len(y),
+        "Positive Outcomes": int(y.sum()),
+    }
+
+
+def wilson_interval(successes, total):
+    if total <= 0:
+        return np.nan, np.nan
+
+    z = 1.96
+    p = successes / total
+
+    denominator = 1 + z * z / total
 
     center = (
-        p + z * z / (2 * observations)
+        p + z * z / (2 * total)
     ) / denominator
 
     margin = (
         z
         * math.sqrt(
-            p * (1 - p) / observations
-            + z * z / (4 * observations ** 2)
+            p * (1 - p) / total
+            + z * z / (4 * total * total)
         )
         / denominator
     )
 
-    return max(0, center - margin), min(1, center + margin)
-
-
-def game_key(team, opponent):
-    return " vs ".join(sorted([team, opponent]))
+    return (
+        max(0, center - margin),
+        min(1, center + margin),
+    )
 
 
 # ============================================================
-# FREE DATA SOURCES
+# FREE NFL DATA
 # ============================================================
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def download_parquet(path):
+def download_parquet(path, columns=None):
     response = requests.get(
         BASE_URL + path,
         timeout=180,
@@ -359,256 +378,254 @@ def download_parquet(path):
 
     response.raise_for_status()
 
-    return pq.read_table(
+    df = pd.read_parquet(
         BytesIO(response.content)
-    ).to_pandas()
+    )
+
+    if columns:
+        available = [
+            c for c in columns
+            if c in df.columns
+        ]
+
+        df = df[available].copy()
+
+    return df
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_players(season):
+    df = download_parquet(
+        f"stats_player/stats_player_week_{season}.parquet"
+    )
+
+    if "season_type" in df.columns:
+        df = df[df["season_type"] == "REG"].copy()
+
+    if "recent_team" not in df.columns:
+        if "team" in df.columns:
+            df["recent_team"] = df["team"]
+        else:
+            raise ValueError("Player team column unavailable.")
+
+    if "player_display_name" not in df.columns:
+        df["player_display_name"] = df.get(
+            "player_name",
+            df["player_id"],
+        )
+
+    df["recent_team"] = (
+        df["recent_team"].map(normalize_team)
+    )
+
+    df = df[df["position"].isin(POSITIONS)].copy()
+
+    df = numeric_columns(
+        df,
+        [
+            "week",
+            "carries",
+            "targets",
+            "receptions",
+            "rushing_yards",
+            "receiving_yards",
+            "rushing_tds",
+            "receiving_tds",
+        ],
+    )
+
+    df["Touchdowns"] = (
+        df["rushing_tds"]
+        + df["receiving_tds"]
+    )
+
+    df["Scored"] = (
+        df["Touchdowns"] > 0
+    ).astype(int)
+
+    df["Opportunities"] = (
+        df["carries"]
+        + df["targets"]
+    )
+
+    df["week"] = df["week"].astype(int)
+
+    return df.sort_values(
+        ["week", "player_id"]
+    ).reset_index(drop=True)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_schedule(season):
     response = requests.get(
         SCHEDULE_URL,
-        timeout=90,
+        timeout=60,
     )
 
     response.raise_for_status()
 
-    frame = pd.read_csv(
-        BytesIO(response.content),
-        low_memory=False,
-    )
-
-    frame = frame[
-        (frame["season"] == season)
-        & (frame["game_type"] == "REG")
-    ].copy()
-
-    for column in ["home_team", "away_team"]:
-        frame[column] = frame[column].map(normalize_team)
-
-    for column in [
-        "home_score",
-        "away_score",
-        "spread_line",
-        "total_line",
-    ]:
-        if column not in frame.columns:
-            frame[column] = np.nan
-
-        frame[column] = pd.to_numeric(
-            frame[column],
-            errors="coerce",
-        )
-
-    return frame.sort_values(
-        ["week", "gameday"]
-    ).reset_index(drop=True)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_player_data(season):
-    frame = download_parquet(
-        f"stats_player/stats_player_week_{season}.parquet"
-    )
-
-    if "season_type" in frame.columns:
-        frame = frame[
-            frame["season_type"] == "REG"
-        ].copy()
-
-    if "recent_team" not in frame.columns:
-        if "team" in frame.columns:
-            frame["recent_team"] = frame["team"]
-        else:
-            frame["recent_team"] = "UNK"
-
-    if "player_display_name" not in frame.columns:
-        frame["player_display_name"] = frame.get(
-            "player_name",
-            frame["player_id"],
-        )
-
-    frame = frame[
-        frame["position"].isin(POSITIONS)
-    ].copy()
-
-    frame = add_numeric_columns(
-        frame,
-        [
-            "week",
-            "rushing_tds",
-            "receiving_tds",
-            "carries",
-            "targets",
-            "receptions",
-            "rushing_yards",
-            "receiving_yards",
-        ],
-    )
-
-    frame["week"] = frame["week"].astype(int)
-
-    frame["recent_team"] = frame[
-        "recent_team"
-    ].map(normalize_team)
-
-    frame["touchdowns"] = (
-        frame["rushing_tds"]
-        + frame["receiving_tds"]
-    )
-
-    frame["scored_td"] = (
-        frame["touchdowns"] >= 1
-    ).astype(int)
-
-    frame["scored_2"] = (
-        frame["touchdowns"] >= 2
-    ).astype(int)
-
-    frame["scored_3"] = (
-        frame["touchdowns"] >= 3
-    ).astype(int)
-
-    frame["opportunities"] = (
-        frame["carries"] + frame["targets"]
-    )
-
-    return frame.sort_values(
-        ["week", "player_id"]
-    ).reset_index(drop=True)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_play_data(season):
-    url = (
-        BASE_URL
-        + f"pbp/play_by_play_{season}.parquet"
-    )
-
-    response = requests.get(
-        url,
-        timeout=180,
-    )
-
-    response.raise_for_status()
-
-    parquet = pq.ParquetFile(
+    df = pd.read_csv(
         BytesIO(response.content)
     )
 
-    desired = [
+    df = df[
+        (df["season"] == season)
+        & (df["game_type"] == "REG")
+    ].copy()
+
+    for column in ["home_team", "away_team"]:
+        df[column] = df[column].map(normalize_team)
+
+    if "gametime" not in df.columns:
+        df["gametime"] = ""
+
+    date_text = (
+        df["gameday"].astype(str)
+        + " "
+        + df["gametime"].fillna("").astype(str)
+    )
+
+    kickoff = pd.to_datetime(
+        date_text,
+        errors="coerce",
+    )
+
+    try:
+        df["Kickoff UTC"] = (
+            kickoff.dt.tz_localize(
+                "America/New_York",
+                ambiguous="NaT",
+                nonexistent="NaT",
+            )
+            .dt.tz_convert("UTC")
+        )
+    except Exception:
+        df["Kickoff UTC"] = pd.NaT
+
+    return df.sort_values(
+        ["week", "gameday", "gametime"]
+    ).reset_index(drop=True)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_pbp(season):
+    columns = [
         "game_id",
-        "game_date",
+        "play_id",
         "week",
         "season_type",
         "posteam",
         "defteam",
         "yardline_100",
         "play_type",
-        "play_id",
-        "qtr",
-        "game_seconds_remaining",
+        "rush_attempt",
+        "pass_attempt",
         "rusher_player_id",
         "receiver_player_id",
         "td_player_id",
-        "rush_attempt",
-        "pass_attempt",
+        "touchdown",
         "rush_touchdown",
         "pass_touchdown",
-        "touchdown",
+        "return_touchdown",
         "no_play",
+        "qtr",
+        "game_seconds_remaining",
     ]
 
-    available = [
-        c for c in desired
-        if c in parquet.schema.names
-    ]
+    df = download_parquet(
+        f"pbp/play_by_play_{season}.parquet",
+        columns,
+    )
 
-    frame = parquet.read(
-        columns=available
-    ).to_pandas()
+    if "season_type" in df.columns:
+        df = df[df["season_type"] == "REG"].copy()
 
-    if "season_type" in frame.columns:
-        frame = frame[
-            frame["season_type"] == "REG"
-        ].copy()
-
-    frame = add_numeric_columns(
-        frame,
+    df = numeric_columns(
+        df,
         [
             "week",
+            "play_id",
             "rush_attempt",
             "pass_attempt",
+            "touchdown",
             "rush_touchdown",
             "pass_touchdown",
-            "touchdown",
+            "return_touchdown",
             "no_play",
         ],
     )
 
-    for column in [
-        "rusher_player_id",
-        "receiver_player_id",
-        "td_player_id",
-    ]:
-        if column not in frame.columns:
-            frame[column] = None
-
-    frame = frame[
-        frame["no_play"] != 1
-    ].copy()
-
-    frame["week"] = frame["week"].astype(int)
+    df = df[df["no_play"] == 0].copy()
 
     for column in ["posteam", "defteam"]:
-        frame[column] = frame[column].map(
-            lambda x: normalize_team(x)
-            if pd.notna(x)
-            else None
-        )
+        if column in df.columns:
+            df[column] = df[column].map(
+                lambda x: normalize_team(x)
+                if pd.notna(x)
+                else x
+            )
 
-    return frame.reset_index(drop=True)
+    df["week"] = df["week"].astype(int)
+
+    return df
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_rosters(season):
-    candidates = [
+    paths = [
         f"weekly_rosters/roster_weekly_{season}.parquet",
         f"rosters/roster_weekly_{season}.parquet",
-        f"rosters/roster_{season}.parquet",
     ]
 
-    for path in candidates:
+    for path in paths:
         try:
-            frame = download_parquet(path)
+            df = download_parquet(path)
 
-            if "gsis_id" in frame.columns:
-                frame["player_id"] = frame["gsis_id"]
-
-            if "player_id" not in frame.columns:
+            if "week" not in df.columns:
                 continue
 
-            if "team" in frame.columns:
-                frame["team"] = frame["team"].map(
+            if "gsis_id" in df.columns:
+                df["player_id"] = df["gsis_id"]
+
+            elif "player_id" not in df.columns:
+                continue
+
+            if "team" in df.columns:
+                df["team"] = df["team"].map(
                     normalize_team
                 )
 
-            if "status" not in frame.columns:
-                frame["status"] = "UNKNOWN"
+            if "status" not in df.columns:
+                df["status"] = "UNKNOWN"
 
-            frame["source_file"] = path
+            df["week"] = pd.to_numeric(
+                df["week"],
+                errors="coerce",
+            )
 
-            return frame
+            df["source_file"] = path
+
+            return df
 
         except Exception:
             continue
 
-    return pd.DataFrame()
+    return pd.DataFrame(
+        columns=[
+            "player_id",
+            "team",
+            "week",
+            "status",
+            "source_file",
+        ]
+    )
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def build_opportunities(pbp):
-    columns = [
+def build_opportunities(season):
+    pbp = load_pbp(season)
+
+    common = [
         "game_id",
         "week",
         "posteam",
@@ -619,1144 +636,513 @@ def build_opportunities(pbp):
     rush = pbp[
         (pbp["rush_attempt"] == 1)
         & pbp["rusher_player_id"].notna()
-    ][columns + [
-        "rusher_player_id",
-        "rush_touchdown",
-    ]].copy()
+    ].copy()
 
-    rush = rush.rename(
-        columns={
-            "rusher_player_id": "player_id",
-            "rush_touchdown": "td",
-        }
-    )
-
-    rush["type"] = "Carry"
+    rush["player_id"] = rush["rusher_player_id"]
+    rush["Carry"] = 1
+    rush["Target"] = 0
+    rush["TD"] = rush["rush_touchdown"]
+    rush["Type"] = "Carry"
 
     receiving = pbp[
         (pbp["pass_attempt"] == 1)
         & pbp["receiver_player_id"].notna()
-    ][columns + [
-        "receiver_player_id",
-        "pass_touchdown",
-    ]].copy()
+    ].copy()
 
-    receiving = receiving.rename(
-        columns={
-            "receiver_player_id": "player_id",
-            "pass_touchdown": "td",
-        }
-    )
+    receiving["player_id"] = receiving[
+        "receiver_player_id"
+    ]
 
-    receiving["type"] = "Target"
+    receiving["Carry"] = 0
+    receiving["Target"] = 1
+    receiving["TD"] = receiving["pass_touchdown"]
+    receiving["Type"] = "Target"
 
-    frame = pd.concat(
-        [rush, receiving],
+    columns = common + [
+        "player_id",
+        "Carry",
+        "Target",
+        "TD",
+        "Type",
+    ]
+
+    df = pd.concat(
+        [
+            rush[columns],
+            receiving[columns],
+        ],
         ignore_index=True,
     )
 
-    frame["yardline_100"] = pd.to_numeric(
-        frame["yardline_100"],
+    df["yardline_100"] = pd.to_numeric(
+        df["yardline_100"],
         errors="coerce",
     )
 
-    frame["opportunity"] = 1
+    df["Opportunity"] = 1
 
-    frame["carry"] = (
-        frame["type"] == "Carry"
-    ).astype(int)
+    df["Red Zone"] = df[
+        "yardline_100"
+    ].between(1, 20).astype(int)
 
-    frame["target"] = (
-        frame["type"] == "Target"
-    ).astype(int)
+    df["Goal Line"] = df[
+        "yardline_100"
+    ].between(1, 5).astype(int)
 
-    frame["red_zone"] = (
-        frame["yardline_100"].between(1, 20)
-    ).astype(int)
-
-    frame["goal_line"] = (
-        frame["yardline_100"].between(1, 5)
-    ).astype(int)
-
-    frame["zone"] = np.select(
+    df["Zone"] = np.select(
         [
-            frame["goal_line"] == 1,
-            frame["red_zone"] == 1,
+            df["Goal Line"] == 1,
+            df["Red Zone"] == 1,
         ],
         [
             "Goal Line",
             "Red Zone",
         ],
-        default="Outside Red Zone",
+        default="Outside",
     )
 
-    frame["rz_carry"] = (
-        frame["red_zone"] * frame["carry"]
+    df["Red Zone Carry"] = (
+        df["Red Zone"] * df["Carry"]
     )
 
-    frame["rz_target"] = (
-        frame["red_zone"] * frame["target"]
+    df["Red Zone Target"] = (
+        df["Red Zone"] * df["Target"]
     )
 
-    frame["gl_carry"] = (
-        frame["goal_line"] * frame["carry"]
+    df["Goal Line Carry"] = (
+        df["Goal Line"] * df["Carry"]
     )
 
-    frame["gl_target"] = (
-        frame["goal_line"] * frame["target"]
+    df["Goal Line Target"] = (
+        df["Goal Line"] * df["Target"]
     )
 
-    return frame
+    return df
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def first_touchdown_records(pbp):
-    frame = pbp[
+def first_touchdowns(season):
+    pbp = load_pbp(season)
+
+    touchdowns = pbp[
         pbp["touchdown"] == 1
-    ].copy()
+    ].sort_values(
+        ["game_id", "play_id"]
+    ).copy()
 
-    if frame.empty:
-        return pd.DataFrame(
-            columns=[
-                "game_id",
-                "week",
-                "player_id",
-            ]
-        )
-
-    if "play_id" in frame.columns:
-        frame = frame.sort_values(
-            ["game_id", "play_id"]
-        )
-    else:
-        frame = frame.sort_values(
-            ["game_id", "week"]
-        )
-
-    frame = frame.groupby(
+    touchdowns = touchdowns.drop_duplicates(
         "game_id",
-        as_index=False,
-    ).head(1).copy()
-
-    frame["player_id"] = frame["td_player_id"]
-
-    rush_mask = (
-        frame["player_id"].isna()
-        & (frame["rush_touchdown"] == 1)
+        keep="first",
     )
 
-    frame.loc[
-        rush_mask,
-        "player_id",
-    ] = frame.loc[
-        rush_mask,
+    if "td_player_id" not in touchdowns.columns:
+        touchdowns["td_player_id"] = None
+
+    touchdowns["First Scorer"] = touchdowns[
+        "td_player_id"
+    ]
+
+    rushing = (
+        touchdowns["First Scorer"].isna()
+        & (touchdowns["rush_touchdown"] == 1)
+    )
+
+    touchdowns.loc[
+        rushing,
+        "First Scorer",
+    ] = touchdowns.loc[
+        rushing,
         "rusher_player_id",
     ]
 
-    pass_mask = (
-        frame["player_id"].isna()
-        & (frame["pass_touchdown"] == 1)
+    receiving = (
+        touchdowns["First Scorer"].isna()
+        & (touchdowns["pass_touchdown"] == 1)
     )
 
-    frame.loc[
-        pass_mask,
-        "player_id",
-    ] = frame.loc[
-        pass_mask,
+    touchdowns.loc[
+        receiving,
+        "First Scorer",
+    ] = touchdowns.loc[
+        receiving,
         "receiver_player_id",
     ]
 
-    return frame[
-        ["game_id", "week", "player_id"]
-    ].reset_index(drop=True)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def season_bundle(season):
-    players = load_player_data(season)
-    schedule = load_schedule(season)
-    pbp = load_play_data(season)
-    plays = build_opportunities(pbp)
-    rosters = load_rosters(season)
-    first = first_touchdown_records(pbp)
-
-    return (
-        players,
-        schedule,
-        pbp,
-        plays,
-        rosters,
-        first,
-    )
+    return touchdowns[
+        [
+            "game_id",
+            "week",
+            "First Scorer",
+        ]
+    ].copy()
 
 
 # ============================================================
-# ROSTER ELIGIBILITY
+# PLAYER AND TEAM SUMMARIES
 # ============================================================
 
-UNAVAILABLE_STATUSES = {
-    "RES",
-    "IR",
-    "PUP",
-    "NFI",
-    "SUS",
-    "SUSP",
-    "CUT",
-    "RET",
-    "DEV",
-    "INACTIVE",
-    "INA",
-    "OUT",
-}
-
-
-def roster_snapshot(rosters, week, historical=True):
-    if rosters.empty:
-        return {}
-
-    frame = rosters.copy()
-
-    if "week" in frame.columns:
-        frame["week"] = pd.to_numeric(
-            frame["week"],
-            errors="coerce",
-        )
-
-        frame = frame[
-            frame["week"] < week
-        ].sort_values("week")
-
-    elif historical:
-        return {}
-
-    frame = frame.dropna(
-        subset=["player_id"]
-    )
-
-    frame = frame.drop_duplicates(
-        "player_id",
-        keep="last",
-    )
-
-    return frame.set_index(
-        "player_id"
-    ).to_dict("index")
-
-
-def roster_status(snapshot, player_id):
-    record = snapshot.get(player_id, {})
-
-    status = record.get(
-        "status",
-        "UNKNOWN",
-    )
-
-    if pd.isna(status):
-        return "UNKNOWN"
-
-    return str(status).upper()
-
-
-def is_unavailable(status):
-    return status in UNAVAILABLE_STATUSES
-
-
-# ============================================================
-# PLAYER SUMMARIES
-# ============================================================
-
-def summarize_players(players):
-    if players.empty:
+def summarize_players(df):
+    if df.empty:
         return pd.DataFrame()
 
-    frame = players.sort_values("week")
+    df = df.sort_values("week")
 
-    result = frame.groupby(
-        "player_id",
-        as_index=False,
-    ).agg(
+    summary = df.groupby("player_id").agg(
         Player=("player_display_name", "last"),
         Team=("recent_team", "last"),
         Position=("position", "last"),
         Games=("week", "nunique"),
         Last_Week=("week", "max"),
-        Touchdowns=("touchdowns", "sum"),
-        TD_Games=("scored_td", "sum"),
-        Two_TD_Games=("scored_2", "sum"),
-        Three_TD_Games=("scored_3", "sum"),
+        Touchdowns=("Touchdowns", "sum"),
+        TD_Games=("Scored", "sum"),
         Carries=("carries", "sum"),
         Targets=("targets", "sum"),
-        Receptions=("receptions", "sum"),
-        Opportunities=("opportunities", "sum"),
+        Opportunities=("Opportunities", "sum"),
         Rushing_Yards=("rushing_yards", "sum"),
         Receiving_Yards=("receiving_yards", "sum"),
+    ).reset_index()
+
+    summary["TD Rate %"] = (
+        100
+        * summary["TD_Games"]
+        / summary["Games"]
     )
 
-    result["TD Frequency %"] = (
-        100 * result["TD_Games"] / result["Games"]
+    summary["Carries/Game"] = (
+        summary["Carries"]
+        / summary["Games"]
     )
 
-    result["2+ TD Rate %"] = (
-        100 * result["Two_TD_Games"] / result["Games"]
+    summary["Targets/Game"] = (
+        summary["Targets"]
+        / summary["Games"]
     )
 
-    result["3+ TD Rate %"] = (
-        100 * result["Three_TD_Games"] / result["Games"]
+    summary["Opportunities/Game"] = (
+        summary["Opportunities"]
+        / summary["Games"]
     )
 
-    result["Opportunities/Game"] = (
-        result["Opportunities"] / result["Games"]
-    )
-
-    result["Carries/Game"] = (
-        result["Carries"] / result["Games"]
-    )
-
-    result["Targets/Game"] = (
-        result["Targets"] / result["Games"]
-    )
-
-    return result
+    return summary
 
 
-def red_zone_report(plays, metadata):
-    if plays.empty:
-        return pd.DataFrame()
-
-    result = plays.groupby(
-        ["player_id", "posteam"],
-        as_index=False,
-    ).agg(
-        Games=("game_id", "nunique"),
-        Opportunities=("opportunity", "sum"),
-        Red_Zone_Opportunities=("red_zone", "sum"),
-        Goal_Line_Opportunities=("goal_line", "sum"),
-        Red_Zone_Carries=("rz_carry", "sum"),
-        Red_Zone_Targets=("rz_target", "sum"),
-        Goal_Line_Carries=("gl_carry", "sum"),
-        Goal_Line_Targets=("gl_target", "sum"),
-        Touchdowns=("td", "sum"),
-    )
-
-    result = result.merge(
-        metadata[
-            ["player_id", "Player", "Position"]
-        ],
-        on="player_id",
-        how="left",
-    )
-
-    return result.rename(
-        columns={"posteam": "Team"}
-    )
-
-
-def defensive_report(pbp, plays, metadata):
-    if plays.empty:
-        return pd.DataFrame()
-
-    tagged = plays.merge(
-        metadata[
-            ["player_id", "Position"]
-        ],
-        on="player_id",
-        how="left",
-    )
-
-    games = pbp.dropna(
-        subset=["defteam"]
-    ).groupby(
-        "defteam"
-    )["game_id"].nunique()
-
-    result = tagged.groupby(
-        ["defteam", "Position"],
-        as_index=False,
-    ).agg(
-        Touchdowns=("td", "sum"),
-        Opportunities=("opportunity", "sum"),
-        Red_Zone_Allowed=("red_zone", "sum"),
-        Goal_Line_Allowed=("goal_line", "sum"),
-    )
-
-    result["Games"] = result[
-        "defteam"
-    ].map(games).fillna(0)
-
-    result["TDs/Game"] = (
-        result["Touchdowns"]
-        / result["Games"].replace(0, np.nan)
-    )
-
-    result["Red Zone/Game"] = (
-        result["Red_Zone_Allowed"]
-        / result["Games"].replace(0, np.nan)
-    )
-
-    result["Goal Line/Game"] = (
-        result["Goal_Line_Allowed"]
-        / result["Games"].replace(0, np.nan)
-    )
-
-    result["Position Percentile"] = (
-        result.groupby("Position")["TDs/Game"]
-        .rank(pct=True)
-        * 100
-    )
-
-    result["Matchup Grade"] = pd.cut(
-        result["Position Percentile"],
-        bins=[0, 20, 40, 60, 80, 100],
-        labels=["F", "D", "C", "B", "A"],
-        include_lowest=True,
-    )
-
-    return result.rename(
-        columns={"defteam": "Defense"}
-    )
-
-
-# ============================================================
-# TEAM SCORING MODEL
-# ============================================================
-
-def team_scoring_projections(
-    schedule,
-    week,
-    include_market=False,
-):
-    history = schedule[
-        (schedule["week"] < week)
-        & schedule["home_score"].notna()
+def completed_schedule(schedule, cutoff=None):
+    df = schedule[
+        schedule["home_score"].notna()
         & schedule["away_score"].notna()
-    ]
+    ].copy()
 
-    home = history[
-        [
-            "home_team",
-            "home_score",
-            "away_score",
-        ]
-    ].rename(
-        columns={
-            "home_team": "Team",
-            "home_score": "Points",
-            "away_score": "Allowed",
-        }
+    if cutoff is not None:
+        df = df[df["week"] <= cutoff]
+
+    return df
+
+
+def team_scoring_history(schedule, cutoff):
+    df = completed_schedule(
+        schedule,
+        cutoff,
     )
 
-    away = history[
-        [
-            "away_team",
-            "away_score",
-            "home_score",
-        ]
-    ].rename(
-        columns={
-            "away_team": "Team",
-            "away_score": "Points",
-            "home_score": "Allowed",
-        }
-    )
+    home = pd.DataFrame({
+        "Team": df["home_team"],
+        "Opponent": df["away_team"],
+        "Points": df["home_score"],
+        "Allowed": df["away_score"],
+        "Week": df["week"],
+    })
 
-    combined = pd.concat(
+    away = pd.DataFrame({
+        "Team": df["away_team"],
+        "Opponent": df["home_team"],
+        "Points": df["away_score"],
+        "Allowed": df["home_score"],
+        "Week": df["week"],
+    })
+
+    return pd.concat(
         [home, away],
         ignore_index=True,
     )
 
-    averages = combined.groupby("Team").agg(
-        Points=("Points", "mean"),
-        Allowed=("Allowed", "mean"),
-        Games=("Points", "size"),
-    ).to_dict("index")
 
-    league_average = (
-        combined["Points"].mean()
-        if not combined.empty
-        else 22.0
+def projected_team_points(
+    scoring,
+    team,
+    opponent,
+    cutoff,
+    home=False,
+):
+    if scoring.empty:
+        return 22.0
+
+    league = float(scoring["Points"].mean())
+
+    offense = scoring[
+        scoring["Team"] == team
+    ]
+
+    defense = scoring[
+        scoring["Team"] == opponent
+    ]
+
+    off = (
+        offense["Points"].sum()
+        + 4 * league
+    ) / (len(offense) + 4)
+
+    allowed = (
+        defense["Allowed"].sum()
+        + 4 * league
+    ) / (len(defense) + 4)
+
+    recent = offense[
+        offense["Week"] >= cutoff - 3
+    ]
+
+    recent_off = (
+        recent["Points"].sum()
+        + 4 * off
+    ) / (len(recent) + 4)
+
+    estimate = (
+        0.40 * off
+        + 0.25 * recent_off
+        + 0.35 * allowed
     )
 
-    records = []
+    estimate += 0.8 if home else -0.8
 
-    for _, game in schedule[
-        schedule["week"] == week
-    ].iterrows():
-
-        for location in ["Home", "Away"]:
-            if location == "Home":
-                team = game["home_team"]
-                opponent = game["away_team"]
-                direction = 1
-            else:
-                team = game["away_team"]
-                opponent = game["home_team"]
-                direction = -1
-
-            own = averages.get(team, {})
-            defense = averages.get(opponent, {})
-
-            own_points = own.get(
-                "Points",
-                league_average,
-            )
-
-            allowed = defense.get(
-                "Allowed",
-                league_average,
-            )
-
-            historical = (
-                0.55 * own_points
-                + 0.45 * allowed
-                + 0.65 * direction
-            )
-
-            total = game["total_line"]
-            spread = game["spread_line"]
-
-            market_points = np.nan
-
-            if pd.notna(total) and pd.notna(spread):
-                market_points = (
-                    total + direction * spread
-                ) / 2
-
-            projection = historical
-
-            source = "Historical"
-
-            if include_market and pd.notna(market_points):
-                projection = (
-                    0.45 * historical
-                    + 0.55 * market_points
-                )
-
-                source = "Historical + Market"
-
-            records.append({
-                "Team": team,
-                "Opponent": opponent,
-                "Location": location,
-                "Historical Points/Game": own_points,
-                "Opponent Points Allowed/Game": allowed,
-                "Market Implied Points": market_points,
-                "Projected Points": projection,
-                "Game Total": total,
-                "Spread": spread,
-                "Source": source,
-            })
-
-    return pd.DataFrame(records)
+    return float(np.clip(estimate, 8, 42))
 
 
-# ============================================================
-# MODEL CONTEXT
-# ============================================================
+def roster_snapshot(rosters, cutoff):
+    if rosters.empty:
+        return {}
 
-def make_model_context(
-    history,
-    pbp,
-    plays,
-    first,
-    window,
-):
-    cutoff = int(history["week"].max())
-
-    recent_start = cutoff - window + 1
-
-    pbp = pbp[
-        pbp["week"] <= cutoff
+    available = rosters[
+        rosters["week"] <= cutoff
     ].copy()
 
-    plays = plays[
-        plays["week"] <= cutoff
+    available = available.sort_values(
+        "week"
+    ).drop_duplicates(
+        "player_id",
+        keep="last",
+    )
+
+    return available.set_index(
+        "player_id"
+    ).to_dict("index")
+
+
+def is_unavailable(status):
+    status = str(status).upper()
+
+    unavailable = {
+        "RES",
+        "IR",
+        "PUP",
+        "NFI",
+        "SUS",
+        "SUSP",
+        "INA",
+        "RET",
+        "CUT",
+        "UFA",
+        "OUT",
+        "RESERVE",
+    }
+
+    return status in unavailable
+
+
+# ============================================================
+# FEATURE ENGINEERING
+# ============================================================
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def build_week_features(
+    season,
+    week,
+    window=4,
+    minimum=3,
+    positions=tuple(POSITIONS),
+    require_recent=True,
+    roster_filter=True,
+):
+    players = load_players(season)
+    schedule = load_schedule(season)
+    opportunities = build_opportunities(season)
+    pbp = load_pbp(season)
+    rosters = load_rosters(season)
+    first = first_touchdowns(season)
+
+    cutoff = min(
+        week - 1,
+        int(players["week"].max()),
+        int(pbp["week"].max()),
+    )
+
+    if cutoff < 1:
+        return pd.DataFrame()
+
+    history = players[
+        players["week"] <= cutoff
     ].copy()
 
     recent = history[
-        history["week"] >= recent_start
-    ]
+        history["week"] >= cutoff - window + 1
+    ].copy()
+
+    plays = opportunities[
+        opportunities["week"] <= cutoff
+    ].copy()
 
     recent_plays = plays[
-        plays["week"] >= recent_start
-    ]
-
-    metadata = summarize_players(history)
-
-    tagged = plays.merge(
-        metadata[
-            ["player_id", "Position"]
-        ],
-        on="player_id",
-        how="left",
-    )
-
-    conversion = tagged.groupby(
-        ["Position", "zone", "type"]
-    ).agg(
-        TD=("td", "sum"),
-        N=("opportunity", "sum"),
-    ).to_dict("index")
-
-    global_conversion = plays.groupby(
-        ["zone", "type"]
-    ).agg(
-        TD=("td", "sum"),
-        N=("opportunity", "sum"),
-    ).to_dict("index")
-
-    defense_games = pbp.dropna(
-        subset=["defteam"]
-    ).groupby(
-        "defteam"
-    )["game_id"].nunique().to_dict()
-
-    defense_tds = tagged.groupby(
-        ["defteam", "Position"]
-    )["td"].sum().to_dict()
-
-    league_tds = tagged.groupby(
-        "Position"
-    )["td"].sum().to_dict()
-
-    team_usage = recent_plays.groupby(
-        "posteam"
-    ).agg(
-        Opportunities=("opportunity", "sum"),
-        RedZone=("red_zone", "sum"),
-        GoalLine=("goal_line", "sum"),
-    ).to_dict("index")
-
-    position_rates = history.groupby(
-        "position"
-    )["scored_td"].mean().to_dict()
+        plays["week"] >= cutoff - window + 1
+    ].copy()
 
     first_history = first[
         first["week"] <= cutoff
     ]
 
-    first_counts = first_history[
-        "player_id"
-    ].value_counts().to_dict()
+    summary = summarize_players(history)
 
-    game_count = pbp["game_id"].nunique()
+    if summary.empty:
+        return pd.DataFrame()
 
-    return {
-        "cutoff": cutoff,
-        "metadata": metadata,
-        "player_groups": {
-            k: v for k, v
-            in history.groupby("player_id")
-        },
-        "recent_groups": {
-            k: v for k, v
-            in recent.groupby("player_id")
-        },
-        "play_groups": {
-            k: v for k, v
-            in plays.groupby("player_id")
-        },
-        "recent_play_groups": {
-            k: v for k, v
-            in recent_plays.groupby("player_id")
-        },
-        "conversion": conversion,
-        "global_conversion": global_conversion,
-        "defense_games": defense_games,
-        "defense_tds": defense_tds,
-        "league_tds": league_tds,
-        "team_usage": team_usage,
-        "position_rates": position_rates,
-        "first_counts": first_counts,
-        "game_count": game_count,
-    }
-
-
-def conversion_rate(context, position, zone, kind):
-    defaults = {
-        "Outside Red Zone": 0.015,
-        "Red Zone": 0.08,
-        "Goal Line": 0.30,
-    }
-
-    default = defaults[zone]
-
-    global_record = context[
-        "global_conversion"
-    ].get((zone, kind), {})
-
-    global_rate = (
-        global_record.get("TD", 0)
-        + 30 * default
-    ) / (
-        global_record.get("N", 0) + 30
-    )
-
-    record = context["conversion"].get(
-        (position, zone, kind),
-        {},
-    )
-
-    return (
-        record.get("TD", 0)
-        + 30 * global_rate
-    ) / (
-        record.get("N", 0) + 30
-    )
-
-
-# ============================================================
-# CORE PREDICTION MODELS
-# ============================================================
-
-def predict_player(context, player_id, opponent):
-    history = context["player_groups"].get(
-        player_id
-    )
-
-    if history is None or history.empty:
-        return None
-
-    latest = history.iloc[-1]
-
-    team = latest["recent_team"]
-    position = latest["position"]
-
-    games = history["week"].nunique()
-
-    scores = int(history["scored_td"].sum())
-
-    recent = context["recent_groups"].get(
-        player_id,
-        history.iloc[0:0],
-    )
-
-    recent_games = recent["week"].nunique()
-
-    recent_scores = recent["scored_td"].sum()
-
-    baseline = (scores + 1) / (games + 4)
-
-    recent_probability = (
-        recent_scores + 4 * baseline
-    ) / (recent_games + 4)
-
-    legacy = (
-        0.65 * baseline
-        + 0.35 * recent_probability
-    )
-
-    player_plays = context["play_groups"].get(
-        player_id,
-        pd.DataFrame(),
-    )
-
-    recent_plays = context[
-        "recent_play_groups"
-    ].get(
-        player_id,
-        pd.DataFrame(),
-    )
-
-    expected_tds = 0.0
-
-    zones = [
-        "Outside Red Zone",
-        "Red Zone",
-        "Goal Line",
+    metadata = summary[
+        [
+            "player_id",
+            "Position",
+        ]
     ]
 
-    for zone in zones:
-        for kind in ["Carry", "Target"]:
+    tagged = plays.merge(
+        metadata,
+        on="player_id",
+        how="left",
+    )
 
-            season_count = 0
-            recent_count = 0
+    position_conversion = tagged.groupby(
+        ["Position", "Zone", "Type"]
+    ).agg(
+        TD=("TD", "sum"),
+        N=("Opportunity", "sum"),
+    ).to_dict("index")
 
-            if not player_plays.empty:
-                season_count = len(
-                    player_plays[
-                        (player_plays["zone"] == zone)
-                        & (player_plays["type"] == kind)
-                    ]
-                )
+    global_conversion = plays.groupby(
+        ["Zone", "Type"]
+    ).agg(
+        TD=("TD", "sum"),
+        N=("Opportunity", "sum"),
+    ).to_dict("index")
 
-            if not recent_plays.empty:
-                recent_count = len(
-                    recent_plays[
-                        (recent_plays["zone"] == zone)
-                        & (recent_plays["type"] == kind)
-                    ]
-                )
+    defense_games = pbp[
+        pbp["week"] <= cutoff
+    ].groupby(
+        "defteam"
+    )["game_id"].nunique().to_dict()
 
-            season_usage = season_count / games
+    defense_td = tagged.groupby(
+        ["defteam", "Position"]
+    )["TD"].sum().to_dict()
 
-            recent_usage = (
-                recent_count + 4 * season_usage
-            ) / (recent_games + 4)
-
-            projected_usage = (
-                0.60 * season_usage
-                + 0.40 * recent_usage
-            )
-
-            expected_tds += (
-                projected_usage
-                * conversion_rate(
-                    context,
-                    position,
-                    zone,
-                    kind,
-                )
-            )
+    league_td = tagged.groupby(
+        "Position"
+    )["TD"].sum().to_dict()
 
     total_defense_games = sum(
-        context["defense_games"].values()
+        defense_games.values()
     )
 
-    league_rate = safe_div(
-        context["league_tds"].get(position, 0),
-        total_defense_games,
-        0.2,
-    )
-
-    opponent_games = context[
-        "defense_games"
-    ].get(opponent, 0)
-
-    opponent_tds = context[
-        "defense_tds"
-    ].get((opponent, position), 0)
-
-    opponent_rate = (
-        opponent_tds + 6 * league_rate
-    ) / (opponent_games + 6)
-
-    defense_factor = clamp(
-        safe_div(
-            opponent_rate,
-            league_rate,
-            1.0,
-        ),
-        0.75,
-        1.25,
-    )
-
-    usage_probability = (
-        1 - math.exp(
-            -expected_tds * defense_factor
-        )
-    )
-
-    if player_plays.empty:
-        usage_probability = baseline
-
-    recent_opportunities = recent[
-        "opportunities"
-    ].sum()
-
-    season_opportunities = history[
-        "opportunities"
-    ].sum()
-
-    season_usage_pg = (
-        season_opportunities / games
-    )
-
-    recent_usage_pg = safe_div(
-        recent_opportunities,
-        recent_games,
-        season_usage_pg,
-    )
-
-    workload_ratio = safe_div(
-        recent_usage_pg,
-        season_usage_pg,
-        1.0,
-    )
-
-    rz = 0
-    gl = 0
-    play_count = 0
-
-    if not recent_plays.empty:
-        team_plays = recent_plays[
-            recent_plays["posteam"] == team
+    recent_team_totals = recent_plays.groupby(
+        "posteam"
+    )[
+        [
+            "Opportunity",
+            "Red Zone",
+            "Goal Line",
         ]
+    ].sum().to_dict("index")
 
-        rz = int(team_plays["red_zone"].sum())
-        gl = int(team_plays["goal_line"].sum())
-        play_count = len(team_plays)
-
-    team_totals = context[
-        "team_usage"
-    ].get(team, {})
-
-    opportunity_share = safe_div(
-        play_count,
-        team_totals.get("Opportunities", 0),
-    )
-
-    rz_share = safe_div(
-        rz,
-        team_totals.get("RedZone", 0),
-    )
-
-    gl_share = safe_div(
-        gl,
-        team_totals.get("GoalLine", 0),
-    )
-
-    share_factor = clamp(
-        1 + 0.15 * (
-            rz_share - opportunity_share
-        ),
-        0.90,
-        1.10,
-    )
-
-    usage_probability = clamp(
-        usage_probability * share_factor
-    )
-
-    usage_weight = (
-        0.45 * games / (games + 4)
-    )
-
-    if player_plays.empty:
-        usage_weight = 0
-
-    v7 = (
-        (1 - usage_weight) * baseline
-        + usage_weight * usage_probability
-    )
-
-    consensus = np.mean([
-        baseline,
-        legacy,
-        usage_probability,
-        v7,
-    ])
-
-    weighted = (
-        0.15 * baseline
-        + 0.10 * legacy
-        + 0.45 * usage_probability
-        + 0.30 * v7
-    )
-
-    workload_multiplier = clamp(
-        1 + 0.35 * (workload_ratio - 1),
-        0.70,
-        1.35,
-    )
-
-    weighted_lambda = -math.log(
-        1 - clamp(weighted)
-    )
-
-    workload = (
-        1 - math.exp(
-            -weighted_lambda
-            * workload_multiplier
-        )
-    )
-
-    position_prior = context[
-        "position_rates"
-    ].get(position, 0.15)
-
-    two_rate = (
-        history["scored_2"].sum()
-        + 8 * poisson_tail(
-            position_prior,
-            2,
-        )
-    ) / (games + 8)
-
-    three_rate = (
-        history["scored_3"].sum()
-        + 12 * poisson_tail(
-            position_prior,
-            3,
-        )
-    ) / (games + 12)
-
-    record = {
-        "player_id": player_id,
-        "Player": latest["player_display_name"],
-        "Team": team,
-        "Position": position,
-        "Opponent": opponent,
-        "Games": games,
-        "Touchdowns": int(
-            history["touchdowns"].sum()
-        ),
-        "Last Week": int(latest["week"]),
-        "Recent Games": recent_games,
-        "Season Probability": clamp(baseline),
-        "V6 Probability": clamp(legacy),
-        "Usage Probability": clamp(
-            usage_probability
-        ),
-        "V7 Probability": clamp(v7),
-        "Consensus Probability": clamp(
-            consensus
-        ),
-        "Weighted Consensus": clamp(weighted),
-        "Workload Model": clamp(workload),
-        "Adaptive Consensus": clamp(weighted),
-        "Adaptive Calibrated": clamp(weighted),
-        "Position Prior": clamp(position_prior),
-        "Recent Carries/Game": safe_div(
-            recent["carries"].sum(),
-            recent_games,
-        ),
-        "Recent Targets/Game": safe_div(
-            recent["targets"].sum(),
-            recent_games,
-        ),
-        "Recent Opportunities/Game": recent_usage_pg,
-        "Season Opportunities/Game": season_usage_pg,
-        "Workload Change %": (
-            100 * (workload_ratio - 1)
-        ),
-        "Red Zone Opportunities": rz,
-        "Goal Line Opportunities": gl,
-        "Opportunity Share %": (
-            opportunity_share * 100
-        ),
-        "Red Zone Share %": rz_share * 100,
-        "Goal Line Share %": gl_share * 100,
-        "Opponent Position TDs/Game": opponent_rate,
-        "Defense Factor": defense_factor,
-        "Expected TDs": expected_tds * defense_factor,
-        "Historical 2+ TD Rate": two_rate,
-        "Historical 3+ TD Rate": three_rate,
-        "First TD Count": context[
-            "first_counts"
-        ].get(player_id, 0),
+    history_groups = {
+        k: v for k, v in history.groupby("player_id")
     }
 
-    return record
+    recent_groups = {
+        k: v for k, v in recent.groupby("player_id")
+    }
 
+    play_groups = {
+        k: v for k, v in plays.groupby("player_id")
+    }
 
-# ============================================================
-# PREGAME PREDICTION GENERATION
-# ============================================================
+    recent_play_groups = {
+        k: v for k, v in recent_plays.groupby("player_id")
+    }
 
-def completed_games(schedule):
-    return schedule[
-        schedule["home_score"].notna()
-        & schedule["away_score"].notna()
-    ]
+    season_zone_counts = plays.groupby(
+        ["player_id", "Zone", "Type"]
+    )["Opportunity"].sum().to_dict()
 
+    recent_zone_counts = recent_plays.groupby(
+        ["player_id", "Zone", "Type"]
+    )["Opportunity"].sum().to_dict()
 
-def available_week(schedule, players):
-    pending = schedule[
-        schedule["home_score"].isna()
-        | schedule["away_score"].isna()
-    ]
+    first_counts = first_history[
+        "First Scorer"
+    ].value_counts().to_dict()
 
-    if not pending.empty:
-        return int(pending["week"].min())
-
-    return min(
-        18,
-        int(players["week"].max()) + 1,
+    scoring = team_scoring_history(
+        schedule,
+        cutoff,
     )
 
-
-def generate_predictions(
-    players,
-    schedule,
-    pbp,
-    plays,
-    rosters,
-    first,
-    week,
-    positions,
-    minimum,
-    window,
-    require_recent=True,
-    exclude_unavailable=True,
-    historical=True,
-):
-    prior = players[
-        players["week"] < week
-    ].copy()
-
-    if prior.empty:
-        return pd.DataFrame()
-
-    prior_pbp = pbp[
-        pbp["week"] < week
-    ]
-
-    if prior_pbp.empty:
-        return pd.DataFrame()
-
-    cutoff = min(
-        int(prior["week"].max()),
-        int(prior_pbp["week"].max()),
-    )
-
-    prior = prior[
-        prior["week"] <= cutoff
-    ]
-
-    context = make_model_context(
-        prior,
-        pbp,
-        plays,
-        first,
-        window,
-    )
-
-    snapshot = roster_snapshot(
+    roster = roster_snapshot(
         rosters,
-        week,
-        historical=historical,
+        cutoff,
     )
-
-    matchups = {}
 
     games = schedule[
         schedule["week"] == week
-    ]
+    ].copy()
+
+    team_matchups = {}
 
     for _, game in games.iterrows():
-        matchups[game["home_team"]] = (
-            game["away_team"],
+        home = game["home_team"]
+        away = game["away_team"]
+
+        team_matchups[home] = (
+            away,
+            True,
             game["game_id"],
         )
 
-        matchups[game["away_team"]] = (
-            game["home_team"],
+        team_matchups[away] = (
+            home,
+            False,
             game["game_id"],
         )
 
-    projections = team_scoring_projections(
-        schedule,
-        week,
-        include_market=False,
-    )
+    position_rates = history.groupby(
+        "position"
+    )["Scored"].mean().to_dict()
 
-    points_map = {}
+    results = []
 
-    if not projections.empty:
-        points_map = projections.set_index(
-            "Team"
-        )["Projected Points"].to_dict()
+    for _, player in summary.iterrows():
+        pid = player["player_id"]
+        position = player["Position"]
 
-    rows = []
-
-    for _, player in context[
-        "metadata"
-    ].iterrows():
-
-        if player["Position"] not in positions:
+        if position not in positions:
             continue
 
-        if player["Games"] < minimum:
+        games_played = int(player["Games"])
+
+        if games_played < minimum:
             continue
 
         if (
@@ -1765,628 +1151,1254 @@ def generate_predictions(
         ):
             continue
 
-        player_id = player["player_id"]
+        roster_row = roster.get(pid, {})
 
-        status = roster_status(
-            snapshot,
-            player_id,
+        status = roster_row.get(
+            "status",
+            "UNKNOWN",
         )
 
-        if (
-            exclude_unavailable
-            and is_unavailable(status)
-        ):
-            continue
+        roster_week = roster_row.get(
+            "week",
+            0,
+        )
 
         team = player["Team"]
 
-        roster_team = snapshot.get(
-            player_id,
-            {},
-        ).get("team")
+        if (
+            pd.notna(roster_week)
+            and roster_week >= cutoff - 1
+        ):
+            roster_team = roster_row.get("team")
 
-        if pd.notna(roster_team):
-            roster_team = normalize_team(
-                roster_team
+            if pd.notna(roster_team):
+                team = normalize_team(roster_team)
+
+            if (
+                roster_filter
+                and is_unavailable(status)
+            ):
+                continue
+        else:
+            status = "UNKNOWN"
+
+        if team not in team_matchups:
+            continue
+
+        opponent, home, game_id = team_matchups[team]
+
+        h = history_groups[pid]
+
+        r = recent_groups.get(
+            pid,
+            history.iloc[0:0],
+        )
+
+        p = play_groups.get(
+            pid,
+            plays.iloc[0:0],
+        )
+
+        rp = recent_play_groups.get(
+            pid,
+            recent_plays.iloc[0:0],
+        )
+
+        recent_games = int(r["week"].nunique())
+
+        prior = float(
+            position_rates.get(position, 0.15)
+        )
+
+        season_rate = (
+            h["Scored"].sum()
+            + 4 * prior
+        ) / (games_played + 4)
+
+        recent_rate = (
+            r["Scored"].sum()
+            + 4 * season_rate
+        ) / (recent_games + 4)
+
+        season_carries = (
+            h["carries"].sum() / games_played
+        )
+
+        season_targets = (
+            h["targets"].sum() / games_played
+        )
+
+        recent_carries = (
+            r["carries"].sum()
+            + 3 * season_carries
+        ) / (recent_games + 3)
+
+        recent_targets = (
+            r["targets"].sum()
+            + 3 * season_targets
+        ) / (recent_games + 3)
+
+        league_position_td = safe_divide(
+            league_td.get(position, 0),
+            total_defense_games,
+        )
+
+        opponent_games = defense_games.get(
+            opponent,
+            0,
+        )
+
+        opponent_td = defense_td.get(
+            (opponent, position),
+            0,
+        )
+
+        opponent_rate = (
+            opponent_td
+            + 6 * league_position_td
+        ) / (opponent_games + 6)
+
+        defense_factor = (
+            opponent_rate / league_position_td
+            if league_position_td > 0
+            else 1.0
+        )
+
+        defense_factor = float(
+            np.clip(defense_factor, 0.75, 1.25)
+        )
+
+        expected_tds = 0.0
+
+        defaults = {
+            "Outside": 0.015,
+            "Red Zone": 0.08,
+            "Goal Line": 0.30,
+        }
+
+        for zone in defaults:
+            for kind in ["Carry", "Target"]:
+                g = global_conversion.get(
+                    (zone, kind),
+                    {"TD": 0, "N": 0},
+                )
+
+                global_rate = (
+                    g["TD"]
+                    + 30 * defaults[zone]
+                ) / (g["N"] + 30)
+
+                pos = position_conversion.get(
+                    (position, zone, kind),
+                    {"TD": 0, "N": 0},
+                )
+
+                conversion = (
+                    pos["TD"]
+                    + 30 * global_rate
+                ) / (pos["N"] + 30)
+
+                season_usage = (
+                    season_zone_counts.get(
+                        (pid, zone, kind),
+                        0,
+                    )
+                    / games_played
+                )
+
+                recent_usage = (
+                    recent_zone_counts.get(
+                        (pid, zone, kind),
+                        0,
+                    )
+                    + 3 * season_usage
+                ) / (recent_games + 3)
+
+                forecast_usage = (
+                    0.55 * season_usage
+                    + 0.45 * recent_usage
+                )
+
+                expected_tds += (
+                    forecast_usage * conversion
+                )
+
+        expected_tds *= defense_factor
+
+        team_points = projected_team_points(
+            scoring,
+            team,
+            opponent,
+            cutoff,
+            home,
+        )
+
+        expected_tds *= float(
+            np.clip(
+                team_points / 22.0,
+                0.80,
+                1.20,
+            )
+        )
+
+        team_recent = recent_team_totals.get(
+            team,
+            {},
+        )
+
+        player_team_recent = rp[
+            rp["posteam"] == team
+        ]
+
+        opportunity_share = safe_divide(
+            player_team_recent["Opportunity"].sum(),
+            team_recent.get("Opportunity", 0),
+        )
+
+        rz_share = safe_divide(
+            player_team_recent["Red Zone"].sum(),
+            team_recent.get("Red Zone", 0),
+        )
+
+        gl_share = safe_divide(
+            player_team_recent["Goal Line"].sum(),
+            team_recent.get("Goal Line", 0),
+        )
+
+        usage_probability = (
+            1 - math.exp(-expected_tds)
+            if len(p)
+            else season_rate
+        )
+
+        legacy = (
+            0.65 * season_rate
+            + 0.35 * recent_rate
+        )
+
+        v7_weight = (
+            0.45 * games_played
+            / (games_played + 4)
+        )
+
+        v7 = (
+            (1 - v7_weight) * season_rate
+            + v7_weight * usage_probability
+        )
+
+        season_workload = (
+            season_carries + season_targets
+        )
+
+        recent_workload = (
+            recent_carries + recent_targets
+        )
+
+        workload_factor = (
+            recent_workload + 2
+        ) / (season_workload + 2)
+
+        workload_factor = float(
+            np.clip(workload_factor, 0.70, 1.35)
+        )
+
+        workload_lambda = (
+            -math.log(
+                1 - float(clip_probability(v7))
+            )
+            * workload_factor
+        )
+
+        workload = (
+            1 - math.exp(-workload_lambda)
+        )
+
+        weighted = (
+            0.15 * season_rate
+            + 0.10 * legacy
+            + 0.35 * usage_probability
+            + 0.15 * v7
+            + 0.25 * workload
+        )
+
+        first_count = int(
+            first_counts.get(pid, 0)
+        )
+
+        row = {
+            "Season": season,
+            "Week": week,
+            "Data Cutoff": cutoff,
+            "game_id": game_id,
+            "player_id": pid,
+            "Player": player["Player"],
+            "Team": team,
+            "Opponent": opponent,
+            "Position": position,
+            "Roster Status": status,
+            "Games": games_played,
+            "Recent Games": recent_games,
+            "Touchdowns": h["Touchdowns"].sum(),
+            "Season TD Rate": season_rate,
+            "Recent TD Rate": recent_rate,
+            "Carries Per Game": season_carries,
+            "Targets Per Game": season_targets,
+            "Recent Carries Per Game": recent_carries,
+            "Recent Targets Per Game": recent_targets,
+            "Projected Carries": (
+                0.45 * season_carries
+                + 0.55 * recent_carries
+            ),
+            "Projected Targets": (
+                0.45 * season_targets
+                + 0.55 * recent_targets
+            ),
+            "Red Zone Per Game": (
+                p["Red Zone"].sum()
+                / games_played
+            ),
+            "Goal Line Per Game": (
+                p["Goal Line"].sum()
+                / games_played
+            ),
+            "Recent Red Zone Per Game": safe_divide(
+                rp["Red Zone"].sum(),
+                recent_games,
+            ),
+            "Recent Goal Line Per Game": safe_divide(
+                rp["Goal Line"].sum(),
+                recent_games,
+            ),
+            "Red Zone Opportunities": (
+                rp["Red Zone"].sum()
+            ),
+            "Goal Line Opportunities": (
+                rp["Goal Line"].sum()
+            ),
+            "Opportunity Share": opportunity_share,
+            "Red Zone Share": rz_share,
+            "Goal Line Share": gl_share,
+            "Defense Factor": defense_factor,
+            "Opponent Position TDs/Game": opponent_rate,
+            "Expected TDs": expected_tds,
+            "Projected Team Points": team_points,
+            "Historical 2TD Rate": (
+                (h["Touchdowns"] >= 2).sum()
+                / games_played
+            ),
+            "Historical 3TD Rate": (
+                (h["Touchdowns"] >= 3).sum()
+                / games_played
+            ),
+            "Historical First TD Rate": (
+                first_count / games_played
+            ),
+            "First TD Count": first_count,
+            "Workload Change %": (
+                (workload_factor - 1) * 100
+            ),
+            "Season Probability": season_rate,
+            "Recent Probability": legacy,
+            "Usage Probability": usage_probability,
+            "V7 Probability": v7,
+            "Workload Model": workload,
+            "Weighted Consensus": weighted,
+        }
+
+        for pos in POSITIONS:
+            row[pos] = int(position == pos)
+
+        results.append(row)
+
+    df = pd.DataFrame(results)
+
+    if df.empty:
+        return df
+
+    for model in CORE_MODELS:
+        df[model] = clip_probability(
+            df[model].astype(float)
+        )
+
+    return df
+
+
+# ============================================================
+# MARKET PROBABILITIES
+# ============================================================
+
+def normalize_first_td(df, values, coverage=0.85):
+    values = np.maximum(
+        np.asarray(values, dtype=float),
+        0,
+    )
+
+    series = pd.Series(
+        values,
+        index=df.index,
+    )
+
+    total = series.groupby(
+        df["game_id"]
+    ).transform("sum")
+
+    result = np.where(
+        total > 0,
+        series / total * coverage,
+        0,
+    )
+
+    return np.asarray(result)
+
+
+def create_market_probabilities(df, models):
+    df = df.copy()
+
+    if df.empty:
+        return df
+
+    for model in models:
+        if model not in df.columns:
+            continue
+
+        p = clip_probability(
+            df[model].to_numpy(dtype=float)
+        )
+
+        df[
+            probability_column(
+                "Anytime TD",
+                model,
+            )
+        ] = p
+
+        first_weight = (
+            -np.log1p(-p)
+            * (
+                1
+                + 0.20
+                * df[
+                    "Historical First TD Rate"
+                ].to_numpy()
+            )
+        )
+
+        df[
+            probability_column(
+                "First TD",
+                model,
+            )
+        ] = normalize_first_td(
+            df,
+            first_weight,
+        )
+
+        for market, count, historical in [
+            (
+                "2+ TD",
+                2,
+                "Historical 2TD Rate",
+            ),
+            (
+                "3+ TD",
+                3,
+                "Historical 3TD Rate",
+            ),
+        ]:
+            poisson = poisson_tail(
+                p,
+                count,
             )
 
-            if roster_team in matchups:
-                team = roster_team
+            games = df["Games"].to_numpy()
 
-        if team not in matchups:
-            continue
+            historical_rate = df[
+                historical
+            ].to_numpy()
 
-        opponent, game_id = matchups[team]
+            empirical_weight = (
+                0.30 * games
+                / (games + 8)
+            )
 
-        result = predict_player(
-            context,
-            player_id,
-            opponent,
+            hybrid = (
+                (1 - empirical_weight) * poisson
+                + empirical_weight * historical_rate
+            )
+
+            df[
+                probability_column(
+                    market,
+                    model,
+                )
+            ] = np.minimum(
+                hybrid,
+                p,
+            )
+
+            df[
+                probability_column(
+                    market,
+                    model + " Poisson",
+                )
+            ] = np.minimum(
+                poisson,
+                p,
+            )
+
+        p2 = probability_column(
+            "2+ TD",
+            model,
         )
 
-        if result is None:
-            continue
-
-        result["Team"] = team
-        result["Game ID"] = game_id
-        result["Game"] = game_key(team, opponent)
-        result["Roster Status"] = status
-        result["Week"] = week
-        result["Data Cutoff"] = cutoff
-        result["Projected Team Points"] = (
-            points_map.get(team, 22.0)
+        p3 = probability_column(
+            "3+ TD",
+            model,
         )
 
-        rows.append(result)
+        df[p3] = np.minimum(
+            df[p3],
+            df[p2],
+        )
+
+    return df
+
+
+def attach_actual_outcomes(df, season, week):
+    if df.empty:
+        return df
+
+    players = load_players(season)
+
+    actual = players[
+        players["week"] == week
+    ].groupby(
+        "player_id"
+    )["Touchdowns"].sum()
+
+    first = first_touchdowns(season)
+
+    first = first[
+        first["week"] == week
+    ].set_index("game_id")["First Scorer"]
+
+    df = df.copy()
+
+    df["Actual Touchdowns"] = (
+        df["player_id"]
+        .map(actual)
+        .fillna(0)
+    )
+
+    df["Actual Participation"] = (
+        df["player_id"].isin(actual.index)
+    )
+
+    df[actual_column("Anytime TD")] = (
+        df["Actual Touchdowns"] >= 1
+    ).astype(int)
+
+    df[actual_column("2+ TD")] = (
+        df["Actual Touchdowns"] >= 2
+    ).astype(int)
+
+    df[actual_column("3+ TD")] = (
+        df["Actual Touchdowns"] >= 3
+    ).astype(int)
+
+    df[actual_column("First TD")] = (
+        df["player_id"]
+        == df["game_id"].map(first)
+    ).astype(int)
+
+    return df
+
+
+# ============================================================
+# HISTORICAL DATASET
+# ============================================================
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def build_historical_dataset(
+    seasons,
+    window=4,
+    minimum=3,
+    positions=tuple(POSITIONS),
+    require_recent=True,
+    roster_filter=True,
+    participants_only=False,
+):
+    frames = []
+
+    for season in sorted(seasons):
+        players = load_players(season)
+        schedule = load_schedule(season)
+        pbp = load_pbp(season)
+
+        latest = min(
+            int(players["week"].max()),
+            int(pbp["week"].max()),
+        )
+
+        complete = completed_schedule(
+            schedule
+        )
+
+        for week in range(
+            minimum + 1,
+            latest + 1,
+        ):
+            scheduled_games = schedule[
+                schedule["week"] == week
+            ]
+
+            completed_games = complete[
+                complete["week"] == week
+            ]
+
+            if (
+                scheduled_games.empty
+                or len(scheduled_games)
+                != len(completed_games)
+            ):
+                continue
+
+            df = build_week_features(
+                season,
+                week,
+                window,
+                minimum,
+                positions,
+                require_recent,
+                roster_filter,
+            )
+
+            if df.empty:
+                continue
+
+            df = create_market_probabilities(
+                df,
+                CORE_MODELS,
+            )
+
+            df = attach_actual_outcomes(
+                df,
+                season,
+                week,
+            )
+
+            if participants_only:
+                df = df[
+                    df["Actual Participation"]
+                ].copy()
+
+            if not df.empty:
+                frames.append(df)
+
+    if not frames:
+        return pd.DataFrame()
+
+    return pd.concat(
+        frames,
+        ignore_index=True,
+    ).sort_values(
+        ["Season", "Week", "game_id", "player_id"]
+    ).reset_index(drop=True)
+
+
+# ============================================================
+# MACHINE LEARNING
+# ============================================================
+
+def feature_matrix(df):
+    return (
+        df.reindex(
+            columns=FEATURES,
+            fill_value=0,
+        )
+        .replace(
+            [np.inf, -np.inf],
+            np.nan,
+        )
+        .fillna(0)
+        .astype(float)
+    )
+
+
+def fit_ml_models(train, market):
+    if not ML_AVAILABLE:
+        return {}
+
+    target = actual_column(market)
+
+    if (
+        len(train) < 500
+        or target not in train.columns
+    ):
+        return {}
+
+    y = train[target].astype(int)
+
+    if y.nunique() < 2 or y.sum() < 20:
+        return {}
+
+    X = feature_matrix(train)
+
+    fitted = {}
+
+    try:
+        logistic = make_pipeline(
+            StandardScaler(),
+            LogisticRegression(
+                C=0.35,
+                max_iter=1000,
+                random_state=42,
+            ),
+        )
+
+        logistic.fit(X, y)
+
+        fitted["Logistic Regression"] = logistic
+
+    except Exception:
+        pass
+
+    try:
+        gradient = HistGradientBoostingClassifier(
+            learning_rate=0.05,
+            max_iter=100,
+            max_leaf_nodes=15,
+            min_samples_leaf=40,
+            l2_regularization=3.0,
+            random_state=42,
+            early_stopping=False,
+        )
+
+        gradient.fit(X, y)
+
+        fitted["Gradient Boosting"] = gradient
+
+    except Exception:
+        pass
+
+    return fitted
+
+
+def apply_ml_models(df, fitted, market):
+    df = df.copy()
+
+    predictions = []
+
+    for name, model in fitted.items():
+        try:
+            p = model.predict_proba(
+                feature_matrix(df)
+            )[:, 1]
+
+            p = clip_probability(p)
+
+            if market == "First TD":
+                total = pd.Series(
+                    p,
+                    index=df.index,
+                ).groupby(
+                    df["game_id"]
+                ).transform("sum")
+
+                p = p / np.maximum(
+                    1.0,
+                    total,
+                )
+
+            df[
+                probability_column(
+                    market,
+                    name,
+                )
+            ] = p
+
+            predictions.append(p)
+
+        except Exception:
+            continue
+
+    if predictions:
+        consensus = df[
+            probability_column(
+                market,
+                "Weighted Consensus",
+            )
+        ].to_numpy()
+
+        ml_mean = np.mean(
+            predictions,
+            axis=0,
+        )
+
+        df[
+            probability_column(
+                market,
+                "Machine Learning Ensemble",
+            )
+        ] = (
+            0.65 * ml_mean
+            + 0.35 * consensus
+        )
+
+    return df
+
+
+# ============================================================
+# ADAPTIVE WEIGHTING
+# ============================================================
+
+def available_models(df, market):
+    prefix = market + " | "
+
+    return [
+        c[len(prefix):]
+        for c in df.columns
+        if c.startswith(prefix)
+        and df[c].notna().any()
+    ]
+
+
+def model_leaderboard(df, market, models=None):
+    target = actual_column(market)
+
+    if df.empty or target not in df.columns:
+        return pd.DataFrame()
+
+    if models is None:
+        models = available_models(
+            df,
+            market,
+        )
+
+    columns = [
+        probability_column(market, model)
+        for model in models
+        if probability_column(
+            market,
+            model,
+        ) in df.columns
+    ]
+
+    if not columns:
+        return pd.DataFrame()
+
+    comparable = df.dropna(
+        subset=[target] + columns
+    )
+
+    if comparable.empty:
+        return pd.DataFrame()
+
+    rows = []
+
+    for model in models:
+        column = probability_column(
+            market,
+            model,
+        )
+
+        if column not in comparable.columns:
+            continue
+
+        metrics = model_metrics(
+            comparable[target],
+            comparable[column],
+        )
+
+        rows.append({
+            "Model": model,
+            **metrics,
+        })
+
+    return pd.DataFrame(rows).sort_values(
+        "Brier Score"
+    ).reset_index(drop=True)
+
+
+def adaptive_weights(train, market):
+    models = [
+        m for m in CORE_MODELS
+        if probability_column(
+            market,
+            m,
+        ) in train.columns
+    ]
+
+    if not models:
+        return {}
+
+    if len(train) < 200:
+        return {
+            model: 1 / len(models)
+            for model in models
+        }
+
+    target = actual_column(market)
+
+    losses = []
+
+    for model in models:
+        p = train[
+            probability_column(
+                market,
+                model,
+            )
+        ]
+
+        loss = np.mean(
+            (p - train[target]) ** 2
+        )
+
+        losses.append(loss)
+
+    losses = np.asarray(losses)
+
+    weights = np.exp(
+        -35 * (losses - losses.min())
+    )
+
+    weights /= weights.sum()
+
+    return dict(zip(models, weights))
+
+
+def apply_adaptive_model(df, train, market):
+    df = df.copy()
+
+    weights = adaptive_weights(
+        train,
+        market,
+    )
+
+    if not weights:
+        return df
+
+    result = np.zeros(
+        len(df),
+        dtype=float,
+    )
+
+    for model, weight in weights.items():
+        result += (
+            weight
+            * df[
+                probability_column(
+                    market,
+                    model,
+                )
+            ].to_numpy()
+        )
+
+    df[
+        probability_column(
+            market,
+            "Adaptive Consensus",
+        )
+    ] = clip_probability(result)
+
+    return df
+
+
+# ============================================================
+# PROBABILITY CALIBRATION
+# ============================================================
+
+def calibrate_probabilities(
+    train,
+    test,
+    market,
+    model,
+    bins=10,
+    position_specific=True,
+):
+    column = probability_column(
+        market,
+        model,
+    )
+
+    target = actual_column(market)
+
+    raw = test[column].to_numpy(
+        dtype=float
+    )
+
+    if (
+        len(train) < 200
+        or column not in train.columns
+        or target not in train.columns
+    ):
+        return raw
+
+    train = train.dropna(
+        subset=[column, target]
+    ).copy()
+
+    if len(train) < 200:
+        return raw
+
+    edges = np.linspace(
+        0,
+        1,
+        bins + 1,
+    )
+
+    train["_bin"] = np.clip(
+        np.digitize(
+            train[column],
+            edges,
+        ) - 1,
+        0,
+        bins - 1,
+    )
+
+    test_bins = np.clip(
+        np.digitize(
+            raw,
+            edges,
+        ) - 1,
+        0,
+        bins - 1,
+    )
+
+    global_groups = {
+        k: v
+        for k, v in train.groupby("_bin")
+    }
+
+    position_groups = {
+        k: v
+        for k, v in train.groupby(
+            ["Position", "_bin"]
+        )
+    }
+
+    result = []
+
+    for i, p in enumerate(raw):
+        b = test_bins[i]
+
+        global_group = global_groups.get(b)
+
+        calibrated = p
+
+        if global_group is not None:
+            n = len(global_group)
+
+            calibrated = (
+                global_group[target].sum()
+                + 100 * p
+            ) / (n + 100)
+
+        if position_specific:
+            position = test.iloc[i]["Position"]
+
+            group = position_groups.get(
+                (position, b)
+            )
+
+            if group is not None:
+                calibrated = (
+                    group[target].sum()
+                    + 100 * calibrated
+                ) / (len(group) + 100)
+
+        result.append(calibrated)
+
+    result = clip_probability(
+        np.asarray(result)
+    )
+
+    if market == "First TD":
+        total = pd.Series(
+            result,
+            index=test.index,
+        ).groupby(
+            test["game_id"]
+        ).transform("sum")
+
+        result = result / np.maximum(
+            1,
+            total,
+        )
+
+    return result
+
+
+def reliability_table(df, probability, actual, bins=10):
+    data = df[
+        [probability, actual]
+    ].dropna().copy()
+
+    data["Probability Band"] = pd.cut(
+        data[probability],
+        bins=np.linspace(
+            0,
+            1,
+            bins + 1,
+        ),
+        include_lowest=True,
+    )
+
+    rows = []
+
+    for band, group in data.groupby(
+        "Probability Band",
+        observed=True,
+    ):
+        n = len(group)
+
+        predicted = group[
+            probability
+        ].mean()
+
+        observed = group[
+            actual
+        ].mean()
+
+        lower, upper = wilson_interval(
+            group[actual].sum(),
+            n,
+        )
+
+        rows.append({
+            "Probability Band": str(band),
+            "Observations": n,
+            "Predicted %": predicted * 100,
+            "Actual %": observed * 100,
+            "Actual Lower 95%": lower * 100,
+            "Actual Upper 95%": upper * 100,
+            "Calibration Error (pp)": (
+                predicted - observed
+            ) * 100,
+        })
 
     return pd.DataFrame(rows)
 
 
 # ============================================================
-# ADAPTIVE MODEL TRAINING
-# ============================================================
-
-def learn_weights(training):
-    if training.empty or len(training) < 200:
-        return {
-            "Season Probability": 0.15,
-            "V6 Probability": 0.10,
-            "Usage Probability": 0.45,
-            "V7 Probability": 0.30,
-            "Consensus Probability": 0.0,
-            "Weighted Consensus": 0.0,
-            "Workload Model": 0.0,
-        }
-
-    losses = {}
-
-    for model in BASE_MODELS:
-        losses[model] = brier_score(
-            training["Actual"],
-            training[model],
-        )
-
-    minimum_loss = min(losses.values())
-
-    raw = {
-        model: math.exp(
-            -150 * (loss - minimum_loss)
-        )
-        for model, loss in losses.items()
-    }
-
-    total = sum(raw.values())
-
-    return {
-        model: value / total
-        for model, value in raw.items()
-    }
-
-
-def apply_weights(frame, weights):
-    result = np.zeros(len(frame))
-
-    for model, weight in weights.items():
-        if model in frame.columns:
-            result += (
-                frame[model].to_numpy()
-                * weight
-            )
-
-    return np.clip(
-        result,
-        0.000001,
-        0.999999,
-    )
-
-
-def fit_calibration(
-    training,
-    prediction_column,
-    actual_column="Actual",
-    bins=10,
-    position_specific=True,
-):
-    if training.empty:
-        return {}
-
-    frame = training.copy()
-
-    frame["Bin"] = np.minimum(
-        bins - 1,
-        np.floor(
-            frame[prediction_column] * bins
-        ).astype(int),
-    )
-
-    result = {}
-
-    global_groups = frame.groupby("Bin")
-
-    for bin_number, group in global_groups:
-        result[("ALL", int(bin_number))] = {
-            "N": len(group),
-            "Actual": group[actual_column].sum(),
-            "Predicted": group[
-                prediction_column
-            ].mean(),
-        }
-
-    if position_specific:
-        for (
-            position,
-            bin_number,
-        ), group in frame.groupby(
-            ["Position", "Bin"]
-        ):
-            result[
-                (position, int(bin_number))
-            ] = {
-                "N": len(group),
-                "Actual": group[
-                    actual_column
-                ].sum(),
-                "Predicted": group[
-                    prediction_column
-                ].mean(),
-            }
-
-    return result
-
-
-def calibrated_probability(
-    probability,
-    position,
-    calibration,
-    bins=10,
-):
-    p = clamp(probability)
-
-    bin_number = min(
-        bins - 1,
-        int(p * bins),
-    )
-
-    global_record = calibration.get(
-        ("ALL", bin_number),
-        {},
-    )
-
-    global_n = global_record.get("N", 0)
-
-    global_rate = (
-        global_record.get("Actual", 0)
-        + 60 * p
-    ) / (global_n + 60)
-
-    position_record = calibration.get(
-        (position, bin_number),
-        {},
-    )
-
-    position_n = position_record.get("N", 0)
-
-    position_rate = (
-        position_record.get("Actual", 0)
-        + 80 * global_rate
-    ) / (position_n + 80)
-
-    return clamp(
-        0.25 * p + 0.75 * position_rate
-    )
-
-
-def apply_calibration(
-    frame,
-    prediction_column,
-    calibration,
-    bins=10,
-):
-    return np.array([
-        calibrated_probability(
-            probability,
-            position,
-            calibration,
-            bins,
-        )
-        for probability, position in zip(
-            frame[prediction_column],
-            frame["Position"],
-        )
-    ])
-
-
-# ============================================================
-# MARKET-SPECIFIC MODELS
-# ============================================================
-
-def market_probability_columns(market):
-    if market == "Anytime TD":
-        return MODELS + [
-            "Historical Position Baseline",
-        ]
-
-    if market == "First TD":
-        return [
-            f"First::{model}"
-            for model in MODELS
-        ]
-
-    prefix = "Two" if market == "2+ TD" else "Three"
-
-    return [
-        f"{prefix}::{model}"
-        for model in MODELS
-    ] + [
-        f"{prefix}::{model} Hybrid"
-        for model in MODELS
-    ]
-
-
-def add_market_probabilities(
-    frame,
-    first_coverage=0.85,
-):
-    if frame.empty:
-        return frame
-
-    frame = frame.copy()
-
-    frame["Historical Position Baseline"] = (
-        frame["Position Prior"]
-    )
-
-    first_coverage = clamp(
-        first_coverage,
-        0.10,
-        0.99,
-    )
-
-    for model in MODELS:
-        p = frame[model].clip(
-            0.000001,
-            0.999999,
-        )
-
-        lam = -np.log1p(-p)
-
-        two = (
-            1 - np.exp(-lam) * (1 + lam)
-        )
-
-        three = (
-            1
-            - np.exp(-lam)
-            * (1 + lam + lam ** 2 / 2)
-        )
-
-        frame[f"Two::{model}"] = two.clip(
-            0.000001,
-            0.999999,
-        )
-
-        frame[f"Three::{model}"] = three.clip(
-            0.000001,
-            0.999999,
-        )
-
-        frame[f"Two::{model} Hybrid"] = (
-            0.75 * two
-            + 0.25 * frame[
-                "Historical 2+ TD Rate"
-            ]
-        ).clip(
-            0.000001,
-            p,
-        )
-
-        frame[f"Three::{model} Hybrid"] = (
-            0.80 * three
-            + 0.20 * frame[
-                "Historical 3+ TD Rate"
-            ]
-        ).clip(
-            0.000001,
-            frame[f"Two::{model} Hybrid"],
-        )
-
-        first_history_factor = (
-            1
-            + 0.25
-            * frame["First TD Count"]
-            / frame["Games"].clip(lower=1)
-        )
-
-        scoring_factor = (
-            frame["Projected Team Points"]
-            / 22
-        ).clip(0.65, 1.50)
-
-        weights = (
-            lam
-            * first_history_factor
-            * scoring_factor
-        )
-
-        denominator = weights.groupby(
-            frame["Game ID"]
-        ).transform("sum")
-
-        first_probability = (
-            first_coverage
-            * weights
-            / denominator.replace(0, np.nan)
-        ).fillna(0)
-
-        frame[f"First::{model}"] = (
-            first_probability
-        )
-
-    return frame
-
-
-def actual_column_for_market(market):
-    return {
-        "Anytime TD": "Actual",
-        "First TD": "Actual First",
-        "2+ TD": "Actual Two",
-        "3+ TD": "Actual Three",
-    }[market]
-
-
-def clean_model_name(column):
-    return column.split("::")[-1]
-
-
-def market_column(market, model):
-    if market == "Anytime TD":
-        return model
-
-    prefix = {
-        "First TD": "First",
-        "2+ TD": "Two",
-        "3+ TD": "Three",
-    }[market]
-
-    return f"{prefix}::{model}"
-
-
-# ============================================================
-# HISTORICAL BACKTESTING
+# WALK-FORWARD VALIDATION
 # ============================================================
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def raw_backtest(
-    season,
-    positions,
-    minimum,
+def walk_forward_evaluation(
+    seasons,
     window,
+    minimum,
+    positions,
     require_recent,
-    population,
+    roster_filter,
+    participants_only,
+    use_ml,
 ):
-    (
-        players,
-        schedule,
-        pbp,
-        plays,
-        rosters,
-        first,
-    ) = season_bundle(season)
-
-    finished = completed_games(schedule)
-
-    available_pbp_games = set(
-        pbp["game_id"].unique()
+    raw = build_historical_dataset(
+        seasons,
+        window,
+        minimum,
+        positions,
+        require_recent,
+        roster_filter,
+        participants_only,
     )
 
-    finished = finished[
-        finished["game_id"].isin(
-            available_pbp_games
-        )
-    ]
-
-    records = []
-
-    max_week = min(
-        int(players["week"].max()),
-        int(pbp["week"].max()),
-    )
-
-    for week in range(2, max_week + 1):
-
-        predictions = generate_predictions(
-            players,
-            schedule,
-            pbp,
-            plays,
-            rosters,
-            first,
-            week,
-            positions,
-            minimum,
-            window,
-            require_recent,
-            True,
-            True,
-        )
-
-        if predictions.empty:
-            continue
-
-        finished_ids = set(
-            finished[
-                finished["week"] == week
-            ]["game_id"]
-        )
-
-        predictions = predictions[
-            predictions["Game ID"].isin(
-                finished_ids
-            )
-        ].copy()
-
-        if predictions.empty:
-            continue
-
-        actual = players[
-            players["week"] == week
-        ].groupby(
-            "player_id"
-        ).agg(
-            Actual_TDs=("touchdowns", "sum"),
-            Actual_Team=("recent_team", "last"),
-        ).reset_index()
-
-        predictions = predictions.merge(
-            actual,
-            on="player_id",
-            how="left",
-        )
-
-        if population == "Observed Participants":
-            predictions = predictions[
-                predictions["Actual_TDs"].notna()
-            ].copy()
-
-        predictions = predictions[
-            predictions["Actual_Team"].isna()
-            | (
-                predictions["Actual_Team"]
-                == predictions["Team"]
-            )
-        ].copy()
-
-        predictions["Observed Participant"] = (
-            predictions["Actual_TDs"].notna()
-        )
-
-        predictions["Actual_TDs"] = (
-            predictions["Actual_TDs"].fillna(0)
-        )
-
-        predictions["Actual"] = (
-            predictions["Actual_TDs"] >= 1
-        ).astype(int)
-
-        predictions["Actual Two"] = (
-            predictions["Actual_TDs"] >= 2
-        ).astype(int)
-
-        predictions["Actual Three"] = (
-            predictions["Actual_TDs"] >= 3
-        ).astype(int)
-
-        first_map = first[
-            first["week"] == week
-        ].set_index(
-            "game_id"
-        )["player_id"].to_dict()
-
-        predictions["Actual First"] = [
-            int(
-                pd.notna(
-                    first_map.get(game_id)
-                )
-                and first_map.get(game_id) == player_id
-            )
-            for game_id, player_id in zip(
-                predictions["Game ID"],
-                predictions["player_id"],
-            )
-        ]
-
-        predictions["Season"] = season
-
-        records.append(predictions)
-
-    if not records:
-        return pd.DataFrame()
-
-    return pd.concat(
-        records,
-        ignore_index=True,
-    )
-
-
-@st.cache_data(show_spinner=False)
-def walk_forward_training(raw):
     if raw.empty:
         return raw
 
-    raw = raw.sort_values(
-        ["Season", "Week", "Game ID", "player_id"]
-    ).reset_index(drop=True)
-
-    prior_parts = []
     evaluated = []
+    training_frames = []
 
-    for (_, _), current in raw.groupby(
+    for (_, _), block in raw.groupby(
         ["Season", "Week"],
         sort=True,
     ):
-        current = current.copy()
+        block = block.copy()
 
-        prior = (
+        train = (
             pd.concat(
-                prior_parts,
+                training_frames,
                 ignore_index=True,
             )
-            if prior_parts
-            else pd.DataFrame()
+            if training_frames
+            else raw.iloc[0:0].copy()
         )
 
-        current["Earlier Training Observations"] = (
-            len(prior)
-        )
+        block["Training Observations"] = len(train)
 
-        weights = learn_weights(prior)
-
-        current["Adaptive Consensus"] = (
-            apply_weights(current, weights)
-        )
-
-        if len(prior) >= 200:
-            calibration = fit_calibration(
-                prior,
-                "Adaptive Consensus",
-                "Actual",
-                10,
-                True,
+        for market in MARKETS:
+            block = apply_adaptive_model(
+                block,
+                train,
+                market,
             )
 
-            current["Adaptive Calibrated"] = (
-                apply_calibration(
-                    current,
-                    "Adaptive Consensus",
-                    calibration,
-                    10,
+            if use_ml:
+                fitted = fit_ml_models(
+                    train,
+                    market,
                 )
+
+                block = apply_ml_models(
+                    block,
+                    fitted,
+                    market,
+                )
+
+            calibrated = calibrate_probabilities(
+                train,
+                block,
+                market,
+                "Weighted Consensus",
+                bins=10,
+                position_specific=True,
             )
 
-        else:
-            current["Adaptive Calibrated"] = (
-                current["Adaptive Consensus"]
-            )
+            block[
+                probability_column(
+                    market,
+                    "Calibrated Consensus",
+                )
+            ] = calibrated
 
-        coverage = 0.85
+            baseline = []
 
-        if not prior.empty:
-            game_outcomes = prior.groupby(
-                ["Season", "Game ID"]
-            )["Actual First"].sum()
+            target = actual_column(market)
 
-            coverage = (
-                game_outcomes.clip(0, 1).sum()
-                + 85
-            ) / (len(game_outcomes) + 100)
+            if len(train):
+                global_rate = train[target].mean()
+            else:
+                global_rate = {
+                    "Anytime TD": 0.17,
+                    "First TD": 0.04,
+                    "2+ TD": 0.03,
+                    "3+ TD": 0.004,
+                }[market]
 
-        current = add_market_probabilities(
-            current,
-            coverage,
-        )
+            for position in block["Position"]:
+                subset = train[
+                    train["Position"] == position
+                ]
 
-        evaluated.append(current)
-        prior_parts.append(current)
+                rate = (
+                    subset[target].sum()
+                    + 100 * global_rate
+                ) / (len(subset) + 100)
+
+                baseline.append(rate)
+
+            block[
+                probability_column(
+                    market,
+                    "Historical Position Baseline",
+                )
+            ] = baseline
+
+        evaluated.append(block)
+
+        training_frames.append(block)
 
     return pd.concat(
         evaluated,
@@ -2394,739 +2406,476 @@ def walk_forward_training(raw):
     )
 
 
-def evaluate_models(frame, market):
-    if frame.empty:
-        return pd.DataFrame()
-
-    actual_column = actual_column_for_market(
-        market
-    )
-
-    actual = frame[actual_column]
-
-    rows = []
-
-    for column in market_probability_columns(
-        market
-    ):
-        if column not in frame.columns:
-            continue
-
-        predicted = frame[column]
-
-        valid = predicted.notna() & actual.notna()
-
-        if not valid.any():
-            continue
-
-        p = predicted[valid]
-        a = actual[valid]
-
-        rows.append({
-            "Model": clean_model_name(column),
-            "Brier Score": brier_score(a, p),
-            "Log Loss": log_loss(a, p),
-            "Average Prediction %": (
-                p.mean() * 100
-            ),
-            "Actual TD Rate %": (
-                a.mean() * 100
-            ),
-            "Bias (pp)": (
-                (p.mean() - a.mean()) * 100
-            ),
-            "Observations": int(valid.sum()),
-            "Positive Outcomes": int(a.sum()),
-        })
-
-    return pd.DataFrame(rows).sort_values(
-        ["Brier Score", "Log Loss"]
-    ).reset_index(drop=True)
-
-
-def reliability_table(
-    frame,
-    prediction_column,
-    actual_column,
-    bins=10,
-):
-    result = frame[
-        [
-            prediction_column,
-            actual_column,
-        ]
-    ].dropna().copy()
-
-    result["Probability Band"] = pd.cut(
-        result[prediction_column],
-        bins=np.linspace(0, 1, bins + 1),
-        include_lowest=True,
-    )
-
-    result = result.groupby(
-        "Probability Band",
-        observed=True,
-    ).agg(
-        Observations=(actual_column, "size"),
-        Predicted=(prediction_column, "mean"),
-        Actual=(actual_column, "mean"),
-        Positive_Outcomes=(actual_column, "sum"),
-    ).reset_index()
-
-    intervals = [
-        wilson_interval(
-            successes,
-            observations,
-        )
-        for successes, observations in zip(
-            result["Positive_Outcomes"],
-            result["Observations"],
-        )
-    ]
-
-    result["Predicted %"] = (
-        result["Predicted"] * 100
-    )
-
-    result["Actual %"] = (
-        result["Actual"] * 100
-    )
-
-    result["Calibration Error (pp)"] = (
-        result["Predicted %"]
-        - result["Actual %"]
-    )
-
-    result["Observed Rate Lower 95%"] = [
-        x[0] * 100 for x in intervals
-    ]
-
-    result["Observed Rate Upper 95%"] = [
-        x[1] * 100 for x in intervals
-    ]
-
-    result["Probability Band"] = result[
-        "Probability Band"
-    ].astype(str)
-
-    return result.drop(
-        columns=["Predicted", "Actual"]
-    )
-
-
 # ============================================================
-# LIVE CALIBRATION AND MARKET DEFAULTS
+# LIVE PREDICTION PIPELINE
 # ============================================================
 
-def prior_training_data(season, week):
-    training = st.session_state.get(
-        "backtest_data",
+def earlier_training_data(season, week):
+    historical = st.session_state.get(
+        "backtest",
         pd.DataFrame(),
     )
 
-    if training.empty:
-        return training
+    if historical.empty:
+        return historical
 
-    return training[
-        (training["Season"] < season)
+    return historical[
+        (historical["Season"] < season)
         | (
-            (training["Season"] == season)
-            & (training["Week"] < week)
+            (historical["Season"] == season)
+            & (historical["Week"] < week)
         )
     ].copy()
 
 
-def prepare_live_predictions(
-    frame,
-    season,
-    week,
-):
-    if frame.empty:
-        return frame
+def choose_model(train, market):
+    if train.empty:
+        return DEFAULT_MODELS[market]
 
-    training = prior_training_data(
-        season,
-        week,
-    )
-
-    weights = learn_weights(training)
-
-    frame["Adaptive Consensus"] = (
-        apply_weights(frame, weights)
-    )
-
-    if len(training) >= 200:
-        calibration = fit_calibration(
-            training,
-            "Adaptive Consensus",
-            "Actual",
-            10,
-            True,
+    eligible = [
+        model
+        for model in available_models(
+            train,
+            market,
         )
-
-        frame["Adaptive Calibrated"] = (
-            apply_calibration(
-                frame,
-                "Adaptive Consensus",
-                calibration,
+        if model != "Historical Position Baseline"
+        and train[
+            probability_column(
+                market,
+                model,
             )
-        )
-
-        frame["Calibration Source"] = (
-            "Earlier historical observations"
-        )
-
-    else:
-        frame["Adaptive Calibrated"] = (
-            frame["Adaptive Consensus"]
-        )
-
-        frame["Calibration Source"] = (
-            "Uncalibrated fallback"
-        )
-
-    coverage = 0.85
-
-    if not training.empty:
-        games = training.groupby(
-            ["Season", "Game ID"]
-        )["Actual First"].sum()
-
-        coverage = (
-            games.clip(0, 1).sum() + 85
-        ) / (len(games) + 100)
-
-    return add_market_probabilities(
-        frame,
-        coverage,
-    )
-
-
-def choose_market_model(
-    season,
-    week,
-    market,
-    automatic=True,
-):
-    if not automatic:
-        return MARKET_DEFAULTS[market]
-
-    training = prior_training_data(
-        season,
-        week,
-    )
-
-    if len(training) < 1000:
-        return MARKET_DEFAULTS[market]
-
-    training = training[
-        training[
-            "Earlier Training Observations"
-        ] >= 200
+        ].notna().sum() >= 500
     ]
 
-    if len(training) < 1000:
-        return MARKET_DEFAULTS[market]
-
-    results = evaluate_models(
-        training,
+    leaderboard = model_leaderboard(
+        train,
         market,
+        eligible,
     )
 
-    if results.empty:
-        return MARKET_DEFAULTS[market]
+    if leaderboard.empty:
+        return DEFAULT_MODELS[market]
 
-    return results.iloc[0]["Model"]
+    return leaderboard.iloc[0]["Model"]
 
 
-def select_market_probability(
-    frame,
-    market,
-    model,
+def live_predictions(
     season,
     week,
-    live_calibration=False,
+    window,
+    minimum,
+    positions,
+    require_recent,
+    roster_filter,
+    use_ml=False,
 ):
-    frame = frame.copy()
-
-    column = market_column(market, model)
-
-    if column not in frame.columns:
-        column = market_column(
-            market,
-            MARKET_DEFAULTS[market],
-        )
-
-    frame["Raw Probability"] = frame[column]
-
-    frame["Probability"] = frame[column]
-
-    frame["Selected Model"] = clean_model_name(
-        column
+    df = build_week_features(
+        season,
+        week,
+        window,
+        minimum,
+        tuple(positions),
+        require_recent,
+        roster_filter,
     )
 
-    frame["Live Calibration Applied"] = False
+    if df.empty:
+        return df
 
-    training = prior_training_data(
+    df = create_market_probabilities(
+        df,
+        CORE_MODELS,
+    )
+
+    train = earlier_training_data(
         season,
         week,
     )
 
-    if (
-        live_calibration
-        and len(training) >= 200
-        and column in training.columns
-        and market != "First TD"
-    ):
-        calibration = fit_calibration(
-            training,
-            column,
-            actual_column_for_market(market),
-            10,
-            True,
+    for market in MARKETS:
+        df = apply_adaptive_model(
+            df,
+            train,
+            market,
         )
 
-        frame["Probability"] = apply_calibration(
-            frame,
-            column,
-            calibration,
-        )
-
-        if market in ["2+ TD", "3+ TD"]:
-            frame["Probability"] = np.minimum(
-                frame["Probability"],
-                frame[model.replace(" Hybrid", "")]
-                if model.replace(
-                    " Hybrid", ""
-                ) in frame.columns
-                else 1,
+        if use_ml and not train.empty:
+            fitted = fit_ml_models(
+                train,
+                market,
             )
 
-        frame["Live Calibration Applied"] = True
+            df = apply_ml_models(
+                df,
+                fitted,
+                market,
+            )
 
-    frame["Probability %"] = (
-        frame["Probability"] * 100
+        df[
+            probability_column(
+                market,
+                "Calibrated Consensus",
+            )
+        ] = calibrate_probabilities(
+            train,
+            df,
+            market,
+            "Weighted Consensus",
+        )
+
+    return df
+
+
+# ============================================================
+# CONFIDENCE AND MODEL AGREEMENT
+# ============================================================
+
+def add_confidence(df, market, model):
+    df = df.copy()
+
+    columns = [
+        probability_column(market, m)
+        for m in CORE_MODELS
+        if probability_column(
+            market,
+            m,
+        ) in df.columns
+    ]
+
+    df["Model Mean"] = df[
+        columns
+    ].mean(axis=1)
+
+    df["Model Spread (pp)"] = (
+        df[columns].max(axis=1)
+        - df[columns].min(axis=1)
+    ) * 100
+
+    df["Model Standard Deviation"] = (
+        df[columns].std(axis=1)
     )
 
-    frame["Fair Odds"] = frame[
+    sample_score = np.minimum(
+        df["Games"] / 12,
+        1,
+    )
+
+    recent_score = np.minimum(
+        df["Recent Games"] / 4,
+        1,
+    )
+
+    agreement_score = np.clip(
+        1 - df["Model Spread (pp)"] / 30,
+        0,
+        1,
+    )
+
+    roster_score = np.where(
+        df["Roster Status"].isin(
+            ["ACT", "ACTIVE"]
+        ),
+        1,
+        0.65,
+    )
+
+    score = (
+        0.35 * sample_score
+        + 0.20 * recent_score
+        + 0.35 * agreement_score
+        + 0.10 * roster_score
+    )
+
+    df["Research Confidence"] = score * 100
+
+    df["Confidence Grade"] = np.select(
+        [
+            score >= 0.85,
+            score >= 0.70,
+            score >= 0.55,
+        ],
+        [
+            "A",
+            "B",
+            "C",
+        ],
+        default="D",
+    )
+
+    df["Probability"] = df[
+        probability_column(
+            market,
+            model,
+        )
+    ]
+
+    df["Probability %"] = (
+        df["Probability"] * 100
+    )
+
+    df["Fair Odds"] = df[
         "Probability"
     ].map(fair_odds)
 
-    frame["Model Spread"] = (
-        frame[BASE_MODELS].max(axis=1)
-        - frame[BASE_MODELS].min(axis=1)
+    return df
+
+
+# ============================================================
+# SIMULATION ENGINE
+# ============================================================
+
+def simulate_game(
+    df,
+    model,
+    simulations=10000,
+    volatility=0.20,
+    seed=42,
+):
+    if df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    rng = np.random.default_rng(seed)
+
+    df = df.reset_index(drop=True).copy()
+
+    p = clip_probability(
+        df[
+            probability_column(
+                "Anytime TD",
+                model,
+            )
+        ].to_numpy()
+    )
+
+    lambdas = -np.log1p(-p)
+
+    n = len(df)
+
+    game_factor = rng.lognormal(
+        mean=-(volatility ** 2) / 2,
+        sigma=volatility,
+        size=simulations,
+    )
+
+    team_factors = {}
+
+    for team in df["Team"].unique():
+        team_factors[team] = rng.lognormal(
+            mean=-0.02,
+            sigma=0.20,
+            size=simulations,
+        )
+
+    counts = np.zeros(
+        (simulations, n),
+        dtype=np.int16,
+    )
+
+    rates = np.zeros(
+        (simulations, n),
+        dtype=float,
+    )
+
+    for i, row in df.iterrows():
+        rates[:, i] = (
+            lambdas[i]
+            * game_factor
+            * team_factors[row["Team"]]
+        )
+
+        counts[:, i] = rng.poisson(
+            rates[:, i]
+        )
+
+    total = counts.sum(axis=1)
+
+    first_index = np.full(
+        simulations,
+        -1,
+        dtype=int,
+    )
+
+    for s in range(simulations):
+        if total[s] > 0:
+            probabilities = (
+                counts[s] / total[s]
+            )
+
+            first_index[s] = rng.choice(
+                n,
+                p=probabilities,
+            )
+
+    rows = []
+
+    for i, row in df.iterrows():
+        atd = np.mean(
+            counts[:, i] >= 1
+        )
+
+        first = np.mean(
+            first_index == i
+        )
+
+        two = np.mean(
+            counts[:, i] >= 2
+        )
+
+        three = np.mean(
+            counts[:, i] >= 3
+        )
+
+        rows.append({
+            "Player": row["Player"],
+            "Team": row["Team"],
+            "Position": row["Position"],
+            "Simulated ATD %": atd * 100,
+            "Simulated First TD %": first * 100,
+            "Simulated 2+ TD %": two * 100,
+            "Simulated 3+ TD %": three * 100,
+            "Expected TDs": counts[:, i].mean(),
+            "ATD Fair Odds": fair_odds(atd),
+        })
+
+    results = pd.DataFrame(rows)
+
+    pair_rows = []
+
+    top = np.argsort(-p)[:10]
+
+    for a in range(len(top)):
+        for b in range(a + 1, len(top)):
+            i = top[a]
+            j = top[b]
+
+            both = np.mean(
+                (counts[:, i] >= 1)
+                & (counts[:, j] >= 1)
+            )
+
+            independent = (
+                np.mean(counts[:, i] >= 1)
+                * np.mean(counts[:, j] >= 1)
+            )
+
+            pair_rows.append({
+                "Player 1": df.iloc[i]["Player"],
+                "Player 2": df.iloc[j]["Player"],
+                "Joint TD Probability %": both * 100,
+                "Independent Estimate %": (
+                    independent * 100
+                ),
+                "Difference (pp)": (
+                    both - independent
+                ) * 100,
+            })
+
+    pairs = pd.DataFrame(pair_rows)
+
+    return results, pairs
+
+
+# ============================================================
+# INJURY REDISTRIBUTION
+# ============================================================
+
+def redistribute_injury(
+    df,
+    unavailable_ids,
+    redistribution=0.75,
+):
+    df = df.copy()
+
+    df["Adjusted Expected TDs"] = df[
+        "Expected TDs"
+    ].astype(float)
+
+    for team in df["Team"].unique():
+        team_mask = df["Team"] == team
+
+        injured = (
+            team_mask
+            & df["player_id"].isin(
+                unavailable_ids
+            )
+        )
+
+        remaining = (
+            team_mask
+            & ~df["player_id"].isin(
+                unavailable_ids
+            )
+        )
+
+        lost = df.loc[
+            injured,
+            "Expected TDs",
+        ].sum()
+
+        df.loc[
+            injured,
+            "Adjusted Expected TDs",
+        ] = 0
+
+        weights = (
+            df.loc[
+                remaining,
+                "Projected Carries",
+            ]
+            + df.loc[
+                remaining,
+                "Projected Targets",
+            ]
+            + 0.1
+        )
+
+        if weights.sum() > 0:
+            weights /= weights.sum()
+
+            df.loc[
+                remaining,
+                "Adjusted Expected TDs",
+            ] += (
+                lost
+                * redistribution
+                * weights
+            )
+
+    df["Original ATD %"] = (
+        1 - np.exp(
+            -df["Expected TDs"]
+        )
     ) * 100
 
-    frame["Model Agreement"] = pd.cut(
-        frame["Model Spread"],
-        bins=[-1, 5, 12, 100],
-        labels=["High", "Moderate", "Low"],
+    df["Adjusted ATD %"] = (
+        1 - np.exp(
+            -df["Adjusted Expected TDs"]
+        )
+    ) * 100
+
+    df["Change (pp)"] = (
+        df["Adjusted ATD %"]
+        - df["Original ATD %"]
     )
 
-    frame = frame.sort_values(
-        "Probability",
-        ascending=False,
-    ).reset_index(drop=True)
-
-    frame.insert(
-        0,
-        "Rank",
-        range(1, len(frame) + 1),
-    )
-
-    return frame
+    return df
 
 
 # ============================================================
-# PREDICTION TRACKER STORAGE
+# SESSION STATE
 # ============================================================
-
-TRACKER_COLUMNS = [
-    "Prediction ID",
-    "Season",
-    "Week",
-    "Player ID",
-    "Player",
-    "Team",
-    "Game ID",
-    "Market",
-    "Model",
-    "Probability",
-    "Sportsbook Odds",
-    "Closing Odds",
-    "Outcome",
-    "Recorded At",
-    "Pregame Verified",
-    "Stake Units",
-]
 
 if "predictions" not in st.session_state:
     st.session_state.predictions = []
 
-if "backtest_data" not in st.session_state:
-    st.session_state.backtest_data = pd.DataFrame()
+if "backtest" not in st.session_state:
+    st.session_state.backtest = pd.DataFrame()
 
+if "backtest_settings" not in st.session_state:
+    st.session_state.backtest_settings = {}
 
-def tracker_frame():
-    frame = pd.DataFrame(
-        st.session_state.predictions
-    )
-
-    for column in TRACKER_COLUMNS:
-        if column not in frame.columns:
-            frame[column] = None
-
-    return frame[TRACKER_COLUMNS]
-
-
-def update_tracker(frame):
-    st.session_state.predictions = (
-        frame.to_dict("records")
-    )
-
-
-def kickoff_timestamp(game):
-    try:
-        date = str(game["gameday"])
-        time = str(game["gametime"])
-
-        timestamp = pd.Timestamp(
-            f"{date} {time}"
-        ).tz_localize(
-            "America/New_York",
-            ambiguous="NaT",
-            nonexistent="NaT",
-        )
-
-        return timestamp.tz_convert("UTC")
-
-    except Exception:
-        return pd.NaT
-
-
-def save_prediction(
-    season,
-    week,
-    player_id,
-    player,
-    team,
-    game_id,
-    market,
-    model,
-    probability,
-    odds=None,
-    stake=1.0,
-):
-    timestamp = datetime.now(
-        timezone.utc
-    ).isoformat()
-
-    schedule = load_schedule(season)
-
-    game = schedule[
-        schedule["game_id"] == game_id
-    ]
-
-    pregame = False
-
-    if not game.empty:
-        kickoff = kickoff_timestamp(
-            game.iloc[0]
-        )
-
-        pregame = (
-            pd.notna(kickoff)
-            and pd.Timestamp(timestamp) < kickoff
-        )
-
-    identifier = hashlib.sha256(
-        (
-            f"{season}|{week}|{player_id}|"
-            f"{market}|{model}|{timestamp}"
-        ).encode()
-    ).hexdigest()[:20]
-
-    record = {
-        "Prediction ID": identifier,
-        "Season": season,
-        "Week": week,
-        "Player ID": player_id,
-        "Player": player,
-        "Team": team,
-        "Game ID": game_id,
-        "Market": market,
-        "Model": model,
-        "Probability": clamp(probability),
-        "Sportsbook Odds": odds,
-        "Closing Odds": None,
-        "Outcome": "Pending",
-        "Recorded At": timestamp,
-        "Pregame Verified": bool(pregame),
-        "Stake Units": stake,
-    }
-
-    st.session_state.predictions.append(record)
-
-
-def grade_predictions():
-    frame = tracker_frame()
-
-    if frame.empty:
-        return 0
-
-    graded = 0
-
-    for season in frame["Season"].dropna().unique():
-
-        try:
-            season = int(season)
-
-            (
-                players,
-                schedule,
-                pbp,
-                plays,
-                rosters,
-                first,
-            ) = season_bundle(season)
-
-        except Exception:
-            continue
-
-        finished = completed_games(schedule)
-
-        finished_ids = set(
-            finished["game_id"]
-        )
-
-        first_map = first.set_index(
-            "game_id"
-        )["player_id"].to_dict()
-
-        for index, row in frame.iterrows():
-
-            if safe_float(row["Season"]) != season:
-                continue
-
-            if row["Outcome"] != "Pending":
-                continue
-
-            week = int(row["Week"])
-            team = normalize_team(row["Team"])
-
-            game_id = row["Game ID"]
-
-            if pd.isna(game_id):
-                game = finished[
-                    (finished["week"] == week)
-                    & (
-                        (finished["home_team"] == team)
-                        | (finished["away_team"] == team)
-                    )
-                ]
-
-                if game.empty:
-                    continue
-
-                game_id = game.iloc[0]["game_id"]
-
-            if game_id not in finished_ids:
-                continue
-
-            actual = players[
-                (players["week"] == week)
-                & (players["recent_team"] == team)
-            ].copy()
-
-            player_id = row["Player ID"]
-
-            if pd.notna(player_id):
-                actual = actual[
-                    actual["player_id"] == player_id
-                ]
-            else:
-                actual = actual[
-                    actual[
-                        "player_display_name"
-                    ].map(normalized_name)
-                    == normalized_name(
-                        row["Player"]
-                    )
-                ]
-
-            if actual.empty:
-                continue
-
-            touchdowns = actual[
-                "touchdowns"
-            ].sum()
-
-            player_id = actual.iloc[0][
-                "player_id"
-            ]
-
-            market = row["Market"]
-
-            if market == "First TD":
-                if game_id not in set(
-                    pbp["game_id"]
-                ):
-                    continue
-
-                hit = (
-                    first_map.get(game_id)
-                    == player_id
-                )
-
-            elif market == "2+ TD":
-                hit = touchdowns >= 2
-
-            elif market == "3+ TD":
-                hit = touchdowns >= 3
-
-            else:
-                hit = touchdowns >= 1
-
-            frame.at[
-                index,
-                "Outcome",
-            ] = "Scored" if hit else "No TD"
-
-            frame.at[
-                index,
-                "Player ID",
-            ] = player_id
-
-            frame.at[
-                index,
-                "Game ID",
-            ] = game_id
-
-            graded += 1
-
-    update_tracker(frame)
-
-    return graded
-
-
-def tracker_metrics(frame):
-    if frame.empty:
-        return
-
-    completed = frame[
-        frame["Outcome"].isin(
-            ["Scored", "No TD"]
-        )
-    ].copy()
-
-    columns = st.columns(3)
-
-    columns[0].metric(
-        "Total Predictions",
-        len(frame),
-    )
-
-    columns[1].metric(
-        "Completed Predictions",
-        len(completed),
-    )
-
-    if completed.empty:
-        columns[2].metric(
-            "Brier Score",
-            "Pending",
-        )
-        return
-
-    completed["Actual"] = (
-        completed["Outcome"] == "Scored"
-    ).astype(int)
-
-    completed["Probability"] = pd.to_numeric(
-        completed["Probability"],
-        errors="coerce",
-    )
-
-    completed = completed[
-        completed["Probability"].between(0, 1)
-    ].copy()
-
-    if completed.empty:
-        return
-
-    columns[2].metric(
-        "Brier Score",
-        f'{brier_score(completed["Actual"], completed["Probability"]):.5f}',
-    )
-
-    completed["Brier"] = (
-        completed["Probability"]
-        - completed["Actual"]
-    ) ** 2
-
-    performance = completed.groupby(
-        ["Model", "Market"],
-        dropna=False,
-    ).agg(
-        Predictions=("Actual", "size"),
-        Hit_Rate=("Actual", "mean"),
-        Brier=("Brier", "mean"),
-    ).reset_index()
-
-    performance["Hit_Rate"] *= 100
-
-    st.subheader("Prediction Performance")
-
-    show_table(performance.round(5))
-
-    completed["Decimal Odds"] = completed[
-        "Sportsbook Odds"
-    ].map(decimal_odds)
-
-    priced = completed[
-        completed["Decimal Odds"].notna()
-    ].copy()
-
-    if priced.empty:
-        return
-
-    priced["Stake Units"] = pd.to_numeric(
-        priced["Stake Units"],
-        errors="coerce",
-    ).fillna(1).clip(lower=0)
-
-    priced["Net Units"] = np.where(
-        priced["Actual"] == 1,
-        (
-            priced["Decimal Odds"] - 1
-        ) * priced["Stake Units"],
-        -priced["Stake Units"],
-    )
-
-    total_stake = priced["Stake Units"].sum()
-    net = priced["Net Units"].sum()
-
-    st.subheader("Hypothetical Recorded-Price Results")
-
-    c1, c2, c3 = st.columns(3)
-
-    c1.metric("Priced Predictions", len(priced))
-
-    c2.metric(
-        "Net Units",
-        f"{net:+.2f}",
-    )
-
-    c3.metric(
-        "Hypothetical ROI",
-        f"{100 * safe_div(net, total_stake):+.2f}%",
-    )
-
-    st.caption(
-        "Includes recorded prices, not verified "
-        "sportsbook transactions. Settlement rules "
-        "and voids require separate verification."
-    )
+if "historical_odds" not in st.session_state:
+    st.session_state.historical_odds = pd.DataFrame()
 
 
 # ============================================================
@@ -3139,11 +2888,17 @@ st.sidebar.caption(
     f"Version {VERSION}"
 )
 
-current_year = datetime.now().year
+current_year = datetime.now(
+    timezone.utc
+).year
+
+seasons = list(
+    range(current_year, 2015, -1)
+)
 
 season = st.sidebar.selectbox(
     "NFL Season",
-    list(range(current_year, 2017, -1)),
+    seasons,
 )
 
 page = st.sidebar.radio(
@@ -3154,490 +2909,507 @@ page = st.sidebar.radio(
 st.sidebar.divider()
 
 st.sidebar.caption(
-    "Free data provided by nflverse."
+    "Free NFL data: nflverse"
 )
 
 st.sidebar.caption(
-    "Statistical research estimates. "
-    "Not guaranteed outcomes."
+    "Experimental statistical research. "
+    "Probabilities are not guaranteed outcomes."
 )
+
+if not ML_AVAILABLE:
+    st.sidebar.warning(
+        "Machine learning unavailable. "
+        "Add scikit-learn to requirements.txt."
+    )
 
 if st.sidebar.button("Refresh NFL Data"):
     st.cache_data.clear()
+
+    st.session_state.backtest = pd.DataFrame()
+
     st.rerun()
 
-try:
-    with st.spinner("Loading NFL research data..."):
-        (
-            players,
-            schedule,
-            pbp,
-            plays,
-            rosters,
-            first,
-        ) = season_bundle(season)
-
-except Exception as error:
-    st.error(
-        "NFL data could not be loaded. "
-        "Try refreshing or selecting an earlier season."
-    )
-
-    st.code(str(error))
-    st.stop()
-
-if players.empty:
-    st.warning(
-        "No player data is available for this season."
-    )
-    st.stop()
-
-latest_week = int(players["week"].max())
-
-next_week = available_week(
-    schedule,
-    players,
-)
-
-metadata = summarize_players(players)
 
 # ============================================================
-# SHARED PAGE CONTROLS
+# INITIAL DATA
+# ============================================================
+
+try:
+    with st.spinner("Loading NFL data..."):
+        players = load_players(season)
+        schedule = load_schedule(season)
+
+except Exception as exc:
+    st.error(
+        f"Unable to load NFL data: {exc}"
+    )
+
+    st.stop()
+
+if players.empty or schedule.empty:
+    st.warning(
+        "No data available for this season."
+    )
+
+    st.stop()
+
+latest_week = int(
+    players["week"].max()
+)
+
+summary = summarize_players(players)
+
+upcoming = schedule[
+    schedule["home_score"].isna()
+    | schedule["away_score"].isna()
+]
+
+default_week = (
+    int(upcoming["week"].min())
+    if not upcoming.empty
+    else int(schedule["week"].max())
+)
+
+
+# ============================================================
+# SHARED PREDICTION CONTROLS
 # ============================================================
 
 def prediction_controls(
-    market="Anytime TD",
+    default_market="Anytime TD",
+    show_market=True,
     key="prediction",
 ):
-    c1, c2, c3, c4 = st.columns(4)
+    a, b, c = st.columns(3)
 
     weeks = sorted(
-        schedule["week"].unique().tolist()
+        schedule["week"].unique()
     )
 
-    week_index = (
-        weeks.index(next_week)
-        if next_week in weeks
-        else len(weeks) - 1
-    )
-
-    week = c1.selectbox(
+    week = a.selectbox(
         "NFL Week",
         weeks,
-        index=week_index,
-        key=f"{key}_week",
+        index=weeks.index(default_week),
+        key=key + "_week",
     )
 
-    options = [
-        "Automatic Market Selection"
-    ] + [
-        clean_model_name(column)
-        for column in market_probability_columns(
-            market
-        )
-    ]
-
-    model_choice = c2.selectbox(
-        "Prediction Model",
-        options,
-        key=f"{key}_model_{market}",
-    )
-
-    window = c3.slider(
+    window = b.slider(
         "Recent Weeks",
+        2,
+        8,
+        4,
+        key=key + "_window",
+    )
+
+    minimum = c.slider(
+        "Minimum Prior Games",
         1,
         10,
-        4,
-        key=f"{key}_window",
-    )
-
-    minimum = c4.slider(
-        "Minimum Games",
-        1,
-        12,
         3,
-        key=f"{key}_minimum",
+        key=key + "_minimum",
     )
 
     positions = st.multiselect(
         "Eligible Positions",
         POSITIONS,
         default=["QB", "RB", "WR", "TE"],
-        key=f"{key}_positions",
-    )
-
-    require_recent = st.checkbox(
-        "Exclude players absent from the last two data weeks",
-        True,
-        key=f"{key}_recent",
-    )
-
-    exclude_unavailable = st.checkbox(
-        "Exclude known unavailable roster statuses",
-        True,
-        key=f"{key}_roster",
-    )
-
-    live_calibration = st.checkbox(
-        "Apply live historical probability calibration",
-        False,
-        disabled=market == "First TD",
-        key=f"{key}_calibration_{market}",
-    )
-
-    st.caption(
-        "Unknown roster statuses remain eligible. "
-        "Prior-week roster information is not an "
-        "official game-day active list."
-    )
-
-    if live_calibration:
-        training = prior_training_data(
-            season,
-            week,
-        )
-
-        if len(training) < 200:
-            st.warning(
-                "Run Historical Backtesting first "
-                "to provide earlier calibration data."
-            )
-
-    model = model_choice
-
-    if model_choice == "Automatic Market Selection":
-        model = choose_market_model(
-            season,
-            week,
-            market,
-        )
-
-    return (
-        int(week),
-        model,
-        window,
-        minimum,
-        positions,
-        require_recent,
-        exclude_unavailable,
-        live_calibration,
-    )
-
-
-@st.cache_data(ttl=1800, show_spinner=False)
-def cached_predictions(
-    season,
-    week,
-    positions,
-    minimum,
-    window,
-    require_recent,
-    exclude_unavailable,
-):
-    bundle = season_bundle(season)
-
-    return generate_predictions(
-        *bundle,
-        week,
-        positions,
-        minimum,
-        window,
-        require_recent,
-        exclude_unavailable,
-        True,
-    )
-
-
-def prediction_page_data(
-    market="Anytime TD",
-    key="prediction",
-):
-    (
-        week,
-        model,
-        window,
-        minimum,
-        positions,
-        require_recent,
-        exclude_unavailable,
-        live_calibration,
-    ) = prediction_controls(
-        market,
-        key,
+        key=key + "_positions",
     )
 
     if not positions:
-        st.info("Select at least one position.")
-        st.stop()
-
-    with st.spinner("Calculating player probabilities..."):
-        frame = cached_predictions(
-            season,
-            week,
-            tuple(positions),
-            minimum,
-            window,
-            require_recent,
-            exclude_unavailable,
+        st.warning(
+            "Select at least one position."
         )
 
-    if frame.empty:
+        st.stop()
+
+    recent = st.checkbox(
+        "Require recent participation",
+        value=True,
+        key=key + "_recent",
+    )
+
+    roster = st.checkbox(
+        "Exclude known unavailable roster statuses",
+        value=True,
+        key=key + "_roster",
+    )
+
+    use_ml = st.checkbox(
+        "Enable machine learning",
+        value=False,
+        disabled=not ML_AVAILABLE,
+        key=key + "_ml",
+    )
+
+    market = default_market
+
+    if show_market:
+        market = st.selectbox(
+            "Touchdown Market",
+            MARKETS,
+            index=MARKETS.index(
+                default_market
+            ),
+            key=key + "_market",
+        )
+
+    try:
+        with st.spinner(
+            "Generating player projections..."
+        ):
+            df = live_predictions(
+                season,
+                week,
+                window,
+                minimum,
+                positions,
+                recent,
+                roster,
+                use_ml,
+            )
+
+    except Exception as exc:
+        st.error(
+            f"Prediction data unavailable: {exc}"
+        )
+
+        st.stop()
+
+    if df.empty:
         st.info(
-            "No eligible players match these settings."
+            "No eligible player projections."
         )
+
         st.stop()
 
-    frame = prepare_live_predictions(
-        frame,
-        season,
-        week,
-    )
-
-    frame = select_market_probability(
-        frame,
+    options = available_models(
+        df,
         market,
-        model,
-        season,
-        week,
-        live_calibration,
-    )
-
-    st.caption(
-        f"Selected model: {model} | "
-        f"Data through Week "
-        f"{int(frame['Data Cutoff'].max())}"
-    )
-
-    return frame, week, model
-
-
-def filter_prediction_games(frame, key):
-    options = ["All Games"] + sorted(
-        frame["Game"].unique().tolist()
     )
 
     selected = st.selectbox(
+        "Prediction Model",
+        ["Automatic Market Selection"] + options,
+        key=key + "_model",
+    )
+
+    train = earlier_training_data(
+        season,
+        week,
+    )
+
+    if selected == "Automatic Market Selection":
+        model = choose_model(
+            train,
+            market,
+        )
+
+        if model not in options:
+            model = DEFAULT_MODELS[market]
+
+        if model not in options:
+            model = options[0]
+
+        st.caption(
+            f"Selected model: {model}"
+        )
+
+    else:
+        model = selected
+
+    if train.empty:
+        st.caption(
+            "Run Historical Backtesting to enable "
+            "historically trained model selection, "
+            "adaptive weights and calibration."
+        )
+
+    st.caption(
+        "Roster information may be delayed. "
+        "Unknown statuses remain eligible. "
+        "Confirm official game-day availability."
+    )
+
+    df = add_confidence(
+        df,
+        market,
+        model,
+    )
+
+    return (
+        df,
+        week,
+        market,
+        model,
+    )
+
+
+def game_filter(df, key):
+    labels = (
+        df["Team"]
+        + " vs "
+        + df["Opponent"]
+    )
+
+    games = sorted(
+        df["game_id"].unique()
+    )
+
+    label_map = {}
+
+    for game_id in games:
+        group = df[
+            df["game_id"] == game_id
+        ]
+
+        first = group.iloc[0]
+
+        label_map[game_id] = (
+            f"{first['Team']} vs "
+            f"{first['Opponent']}"
+        )
+
+    selected = st.selectbox(
         "Filter Game",
-        options,
-        key=f"{key}_game",
+        ["All Games"] + games,
+        format_func=lambda x: (
+            label_map.get(x, x)
+        ),
+        key=key,
     )
 
     if selected != "All Games":
-        return frame[
-            frame["Game"] == selected
+        return df[
+            df["game_id"] == selected
         ].copy()
 
-    return frame
+    return df.copy()
 
 
-def prediction_metrics(frame):
-    if frame.empty:
-        return
+def standard_prediction_table(df):
+    columns = [
+        "Player",
+        "Team",
+        "Opponent",
+        "Position",
+        "Probability %",
+        "Fair Odds",
+        "Confidence Grade",
+        "Research Confidence",
+        "Projected Carries",
+        "Projected Targets",
+        "Goal Line Opportunities",
+        "Red Zone Opportunities",
+        "Roster Status",
+    ]
 
-    top = frame.sort_values(
+    result = df.sort_values(
         "Probability",
         ascending=False,
-    ).iloc[0]
+    )[columns].copy()
 
-    c1, c2, c3 = st.columns(3)
-
-    c1.metric(
-        "Eligible Players",
-        len(frame),
-    )
-
-    c2.metric(
-        "Top Ranked Player",
-        top["Player"],
-    )
-
-    c3.metric(
-        "Highest Probability",
-        f'{top["Probability"] * 100:.1f}%',
-    )
+    return result.round(2)
 
 
-PREDICTION_COLUMNS = [
-    "Rank",
-    "Player",
-    "Team",
-    "Position",
-    "Opponent",
-    "Probability %",
-    "Fair Odds",
-    "Games",
-    "Touchdowns",
-    "Recent Opportunities/Game",
-    "Red Zone Opportunities",
-    "Goal Line Opportunities",
-    "Workload Change %",
-    "Defense Factor",
-    "Model Agreement",
-    "Roster Status",
-]
+# ============================================================
+# PREDICTION TRACKING UTILITIES
+# ============================================================
 
-
-def prediction_table(frame, key):
-    available = [
-        column
-        for column in PREDICTION_COLUMNS
-        if column in frame.columns
-    ]
-
-    show_table(
-        frame[available].round(3),
-        f"td_edge_{key}.csv",
-        key=f"{key}_export",
-    )
-
-
-def sportsbook_comparison(
-    frame,
-    market,
+def prediction_record(
+    row,
     week,
+    market,
     model,
-    key,
+    odds=np.nan,
 ):
-    st.subheader(
-        "Sportsbook Odds Comparison"
-    )
-
-    st.caption(
-        "Enter American odds manually. "
-        "Estimated EV depends on model accuracy "
-        "and does not establish profitability."
-    )
-
-    limit = st.slider(
-        "Players to Display",
-        5,
-        min(100, max(5, len(frame))),
-        min(25, max(5, len(frame))),
-        key=f"{key}_limit",
-    )
-
-    odds_frame = frame.head(limit)[
-        [
-            "player_id",
-            "Player",
-            "Team",
-            "Probability",
-        ]
-    ].copy()
-
-    odds_frame["Sportsbook Odds"] = np.nan
-
-    edited = st.data_editor(
-        odds_frame,
-        hide_index=True,
-        use_container_width=True,
-        disabled=[
-            "player_id",
-            "Player",
-            "Team",
-            "Probability",
-        ],
-        column_config={
-            "player_id": None,
-            "Probability": st.column_config.NumberColumn(
-                "Model Probability",
-                format="%.4f",
-            ),
-            "Sportsbook Odds": st.column_config.NumberColumn(
-                "Sportsbook Odds",
-                step=5,
-            ),
-        },
-        key=f"{key}_editor",
-    )
-
-    edited["Implied Probability"] = edited[
-        "Sportsbook Odds"
-    ].map(implied_probability)
-
-    priced = edited[
-        edited["Implied Probability"].notna()
-    ].copy()
-
-    if priced.empty:
-        return
-
-    priced["Fair Odds"] = priced[
-        "Probability"
-    ].map(fair_odds)
-
-    priced["Model Probability %"] = (
-        priced["Probability"] * 100
-    )
-
-    priced["Implied Probability %"] = (
-        priced["Implied Probability"] * 100
-    )
-
-    priced["Edge (pp)"] = (
-        priced["Probability"]
-        - priced["Implied Probability"]
-    ) * 100
-
-    priced["Estimated EV %"] = [
-        100 * expected_value(p, odds)
-        for p, odds in zip(
-            priced["Probability"],
-            priced["Sportsbook Odds"],
-        )
+    game = schedule[
+        schedule["game_id"] == row["game_id"]
     ]
 
-    priced = priced.sort_values(
-        "Estimated EV %",
-        ascending=False,
+    kickoff = (
+        game.iloc[0]["Kickoff UTC"]
+        if not game.empty
+        else pd.NaT
     )
 
-    show_table(
-        priced[
-            [
-                "Player",
-                "Team",
-                "Sportsbook Odds",
-                "Fair Odds",
-                "Model Probability %",
-                "Implied Probability %",
-                "Edge (pp)",
-                "Estimated EV %",
-            ]
-        ].round(3),
-        "sportsbook_comparison.csv",
-        key=f"{key}_odds_export",
+    now = pd.Timestamp.now(
+        tz="UTC"
     )
 
-    if st.button(
-        "Record Priced Predictions",
-        key=f"{key}_record",
-    ):
-        lookup = frame.set_index(
-            "player_id"
-        )
+    pregame = bool(
+        pd.notna(kickoff)
+        and now < kickoff
+    )
 
-        for _, row in priced.iterrows():
-            original = lookup.loc[
-                row["player_id"]
-            ]
+    identity = (
+        f"{season}|{week}|"
+        f"{row['player_id']}|"
+        f"{market}|{model}"
+    )
 
-            save_prediction(
-                season,
-                week,
-                row["player_id"],
-                row["Player"],
-                row["Team"],
-                original["Game ID"],
-                market,
-                model,
-                row["Probability"],
-                row["Sportsbook Odds"],
+    prediction_id = hashlib.sha256(
+        identity.encode()
+    ).hexdigest()[:20]
+
+    return {
+        "Prediction ID": prediction_id,
+        "Season": season,
+        "Week": int(week),
+        "game_id": row["game_id"],
+        "player_id": row["player_id"],
+        "Player": row["Player"],
+        "Team": row["Team"],
+        "Model": model,
+        "Market": market,
+        "Probability": float(
+            row["Probability"]
+        ),
+        "Sportsbook Odds": odds,
+        "Closing Odds": np.nan,
+        "Outcome": "Pending",
+        "Recorded At": now.isoformat(),
+        "Kickoff UTC": (
+            kickoff.isoformat()
+            if pd.notna(kickoff)
+            else ""
+        ),
+        "Pregame Verified": pregame,
+        "Version": VERSION,
+    }
+
+
+def save_predictions(records):
+    existing = {
+        record.get("Prediction ID")
+        for record in st.session_state.predictions
+    }
+
+    added = 0
+
+    for record in records:
+        if record["Prediction ID"] not in existing:
+            st.session_state.predictions.append(
+                record
             )
 
-        st.success(
-            f"Recorded {len(priced)} predictions."
-        )
+            existing.add(
+                record["Prediction ID"]
+            )
+
+            added += 1
+
+    return added
+
+
+def grade_predictions(records):
+    graded = 0
+
+    for record in records:
+        if record.get("Outcome") != "Pending":
+            continue
+
+        try:
+            yr = int(record["Season"])
+            wk = int(record["Week"])
+
+            games = load_schedule(yr)
+
+            game = games[
+                games["game_id"]
+                == record["game_id"]
+            ]
+
+            if game.empty:
+                continue
+
+            game = game.iloc[0]
+
+            if (
+                pd.isna(game["home_score"])
+                or pd.isna(game["away_score"])
+            ):
+                continue
+
+            stats = load_players(yr)
+
+            if stats["week"].max() < wk:
+                continue
+
+            actual = stats[
+                (stats["week"] == wk)
+                & (
+                    stats["player_id"]
+                    == record["player_id"]
+                )
+            ]
+
+            if actual.empty:
+                record["Outcome"] = (
+                    "Review Participation"
+                )
+
+                continue
+
+            market = record["Market"]
+
+            if market == "First TD":
+                first = first_touchdowns(yr)
+
+                first = first[
+                    first["game_id"]
+                    == record["game_id"]
+                ]
+
+                if first.empty:
+                    game_pbp = load_pbp(yr)
+
+                    game_pbp = game_pbp[
+                        game_pbp["game_id"]
+                        == record["game_id"]
+                    ]
+
+                    if game_pbp.empty:
+                        continue
+
+                    scored = False
+
+                else:
+                    scorer = first.iloc[0][
+                        "First Scorer"
+                    ]
+
+                    if pd.isna(scorer):
+                        record["Outcome"] = (
+                            "Review Scorer"
+                        )
+
+                        continue
+
+                    scored = (
+                        scorer
+                        == record["player_id"]
+                    )
+
+            else:
+                scored = (
+                    actual["Touchdowns"].sum()
+                    >= market_count(market)
+                )
+
+            record["Outcome"] = (
+                "Scored"
+                if scored
+                else "Did Not Score"
+            )
+
+            graded += 1
+
+        except Exception:
+            continue
+
+    return graded
 
 
 # ============================================================
@@ -3645,107 +3417,89 @@ def sportsbook_comparison(
 # ============================================================
 
 if page == "Dashboard":
-
     st.markdown(
         f"""
         <div class="hero">
             <h1>TD Edge Analytics {VERSION}</h1>
             <p>
-                Advanced NFL statistical research,
-                market-specific modeling, historical
-                validation and probability calibration.
+            Advanced NFL statistical research,
+            machine learning, simulation,
+            market modeling and prediction validation.
             </p>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    c1, c2, c3, c4 = st.columns(4)
+    a, b, c, d = st.columns(4)
 
-    c1.metric("NFL Season", season)
+    a.metric(
+        "NFL Season",
+        season,
+    )
 
-    c2.metric(
+    b.metric(
         "Latest Data Week",
         latest_week,
     )
 
-    c3.metric(
+    c.metric(
         "Players Tracked",
-        players["player_id"].nunique(),
+        len(summary),
     )
 
-    c4.metric(
+    d.metric(
         "Total Touchdowns",
-        int(players["touchdowns"].sum()),
+        int(players["Touchdowns"].sum()),
     )
 
     st.subheader(
-        "Version 12.0 Research Platform"
+        "Version 20.0 Research Platform"
     )
 
     st.markdown(
         """
-        - Nine core prediction models
+        - Statistical touchdown probability models
+        - Logistic regression and gradient boosting
+        - Machine learning ensemble
+        - Chronological walk-forward validation
         - Market-specific automatic model selection
-        - Historical adaptive model weighting
-        - Optional live probability calibration
-        - Anytime, first, 2+ and 3+ touchdown models
-        - Alternative multiple-touchdown hybrid models
-        - Independent chronological holdout testing
-        - Historical position baseline benchmarking
-        - Calibration reliability intervals
-        - Historical sportsbook odds import
-        - Closing line analysis
+        - Adaptive model weighting
+        - Position-specific probability calibration
+        - Anytime, first, 2+ and 3+ touchdown research
+        - Monte Carlo game simulations
+        - Joint touchdown probability research
+        - Workload and opportunity forecasting
         - Defensive matchup intelligence
-        - Team scoring projections
-        - Workload trends and breakout research
-        - Roster eligibility intelligence
         - Injury redistribution scenarios
+        - Roster eligibility filtering
+        - Research confidence grades
+        - Historical odds imports
+        - Closing line analysis
+        - Pregame prediction timestamp verification
         - Bulk prediction recording
-        - Pregame timestamp validation
         - Automatic completed-game grading
-        - Weekly research report generation
-        - Data quality diagnostics
         - CSV prediction backups
+        - Data quality monitoring
         """
     )
 
     st.subheader(
-        "Initial Market Model Defaults"
+        "Season Touchdown Leaders"
     )
 
-    defaults = pd.DataFrame([
-        {
-            "Market": market,
-            "Model": model,
-        }
-        for market, model
-        in MARKET_DEFAULTS.items()
-    ])
-
-    show_table(defaults)
-
-    st.caption(
-        "Defaults are informed by earlier research. "
-        "This replacement implementation must be "
-        "backtested independently before assuming "
-        "the same historical scores."
-    )
-
-    st.subheader("Season Touchdown Leaders")
-
-    leaders = metadata.sort_values(
+    leaders = summary.sort_values(
         "Touchdowns",
         ascending=False,
     ).head(20)
 
     st.bar_chart(
-        leaders.set_index("Player")[
-            "Touchdowns"
-        ]
+        leaders.set_index(
+            "Player"
+        )["Touchdowns"]
     )
 
-    show_table(
+    display_table(
         leaders[
             [
                 "Player",
@@ -3753,11 +3507,44 @@ if page == "Dashboard":
                 "Position",
                 "Games",
                 "Touchdowns",
-                "TD Frequency %",
+                "TD Rate %",
                 "Opportunities/Game",
             ]
         ].round(2)
     )
+
+    st.subheader(
+        "Historical Model Status"
+    )
+
+    if st.session_state.backtest.empty:
+        st.info(
+            "Run Historical Backtesting to train "
+            "and evaluate the advanced models."
+        )
+
+    else:
+        rows = []
+
+        for market in MARKETS:
+            leaderboard = model_leaderboard(
+                st.session_state.backtest,
+                market,
+            )
+
+            if not leaderboard.empty:
+                best = leaderboard.iloc[0]
+
+                rows.append({
+                    "Market": market,
+                    "Best Historical Model": best["Model"],
+                    "Brier Score": best["Brier Score"],
+                    "Observations": best["Observations"],
+                })
+
+        display_table(
+            pd.DataFrame(rows)
+        )
 
 
 # ============================================================
@@ -3765,19 +3552,17 @@ if page == "Dashboard":
 # ============================================================
 
 elif page == "NFL Schedule":
-
     st.title("NFL Schedule")
 
     week = st.selectbox(
-        "NFL Week",
+        "Week",
         sorted(schedule["week"].unique()),
-        index=min(
-            next_week - 1,
-            len(schedule["week"].unique()) - 1,
-        ),
+        index=list(
+            sorted(schedule["week"].unique())
+        ).index(default_week),
     )
 
-    frame = schedule[
+    games = schedule[
         schedule["week"] == week
     ].copy()
 
@@ -3788,278 +3573,363 @@ elif page == "NFL Schedule":
         "home_team",
         "away_score",
         "home_score",
-        "spread_line",
-        "total_line",
         "stadium",
-        "roof",
-        "surface",
-        "temp",
-        "wind",
     ]
 
-    show_table(
-        frame[
+    display_table(
+        games[
             [
-                column for column in columns
-                if column in frame.columns
+                c for c in columns
+                if c in games.columns
             ]
-        ],
-        "nfl_schedule.csv",
+        ]
     )
 
 
 # ============================================================
-# TOUCHDOWN ENGINE / MATCHUP RESEARCH / WEEKLY LEADERBOARD
+# TOUCHDOWN ENGINE AND WEEKLY LEADERBOARD
 # ============================================================
 
 elif page in [
     "Touchdown Probability Engine",
     "Game Matchup Research",
     "Weekly Leaderboard",
-    "Best Value Leaderboard",
+    "Confidence Grades",
+    "Model Agreement",
+    "Weekly Research Report",
 ]:
-
     st.title(page)
 
-    market = st.selectbox(
-        "Touchdown Market",
-        MARKETS,
-        key="engine_market",
+    df, week, market, model = (
+        prediction_controls(
+            key="main_engine"
+        )
     )
 
-    frame, week, model = prediction_page_data(
-        market,
-        "engine",
+    df = game_filter(
+        df,
+        "main_game_filter",
     )
 
-    if page in [
-        "Touchdown Probability Engine",
-        "Game Matchup Research",
-    ]:
-        frame = filter_prediction_games(
-            frame,
-            "engine",
+    df = df.sort_values(
+        "Probability",
+        ascending=False,
+    )
+
+    if df.empty:
+        st.stop()
+
+    a, b, c = st.columns(3)
+
+    a.metric(
+        "Eligible Players",
+        len(df),
+    )
+
+    b.metric(
+        "Top Ranked Player",
+        df.iloc[0]["Player"],
+    )
+
+    c.metric(
+        "Highest Probability",
+        f"{df.iloc[0]['Probability %']:.2f}%",
+    )
+
+    if page == "Model Agreement":
+        columns = [
+            "Player",
+            "Team",
+            "Position",
+            "Model Spread (pp)",
+            "Confidence Grade",
+        ]
+
+        result = df[columns].copy()
+
+        for name in CORE_MODELS:
+            column = probability_column(
+                market,
+                name,
+            )
+
+            result[name] = (
+                df[column] * 100
+            )
+
+        display_table(
+            result.round(2)
         )
 
-    teams = st.multiselect(
-        "Filter Teams",
-        sorted(frame["Team"].unique()),
-    )
+    elif page == "Confidence Grades":
+        st.caption(
+            "Confidence grades measure data coverage, "
+            "recent participation and model agreement. "
+            "They are not calibrated probabilities "
+            "of prediction correctness."
+        )
 
-    if teams:
-        frame = frame[
-            frame["Team"].isin(teams)
-        ].copy()
+        grade = st.multiselect(
+            "Confidence Grade",
+            ["A", "B", "C", "D"],
+            default=["A", "B", "C", "D"],
+        )
 
-    prediction_metrics(frame)
+        result = df[
+            df["Confidence Grade"].isin(grade)
+        ]
 
-    if page == "Best Value Leaderboard":
+        display_table(
+            standard_prediction_table(result)
+        )
 
-        sportsbook_comparison(
-            frame,
-            market,
-            week,
-            model,
-            "value",
+    elif page == "Game Matchup Research":
+        st.subheader(
+            "Player Touchdown Projections"
+        )
+
+        display_table(
+            standard_prediction_table(df)
+        )
+
+        st.subheader(
+            "Team Scoring Projections"
+        )
+
+        display_table(
+            df.groupby(
+                ["Team", "Opponent"]
+            ).agg(
+                Projected_Points=(
+                    "Projected Team Points",
+                    "first",
+                ),
+                Expected_Player_TDs=(
+                    "Expected TDs",
+                    "sum",
+                ),
+            ).reset_index().round(2)
         )
 
     else:
+        limit = st.slider(
+            "Players to Display",
+            10,
+            200,
+            50,
+        )
 
-        tabs = st.tabs([
-            "All Players",
-            "Team Breakdown",
-            "Defensive Comparison",
-            "Player Breakdown",
-            "Model Comparison",
-            "Sportsbook Edge",
-            "Record Predictions",
-        ])
+        result = df.head(limit)
 
-        with tabs[0]:
-            prediction_table(
-                frame,
-                "engine_all",
+        display_table(
+            standard_prediction_table(result)
+        )
+
+        st.bar_chart(
+            result.head(15).set_index(
+                "Player"
+            )["Probability %"]
+        )
+
+    st.subheader(
+        "Record Pregame Predictions"
+    )
+
+    count = st.number_input(
+        "Number of Top Players to Record",
+        min_value=1,
+        max_value=min(100, len(df)),
+        value=min(10, len(df)),
+    )
+
+    if st.button(
+        "Record Predictions",
+        type="primary",
+    ):
+        records = [
+            prediction_record(
+                row,
+                week,
+                market,
+                model,
+            )
+            for _, row in df.head(count).iterrows()
+        ]
+
+        pregame_records = [
+            record
+            for record in records
+            if record["Pregame Verified"]
+        ]
+
+        added = save_predictions(
+            pregame_records
+        )
+
+        st.success(
+            f"Recorded {added} new pregame predictions."
+        )
+
+        if len(pregame_records) < len(records):
+            st.warning(
+                "Predictions with elapsed or unknown "
+                "kickoff times were not recorded."
             )
 
-        with tabs[1]:
-            team_summary = frame.groupby(
-                "Team",
-                as_index=False,
-            ).agg(
-                Eligible_Players=("Player", "size"),
-                Average_Probability=("Probability", "mean"),
-                Highest_Probability=("Probability", "max"),
-                Expected_Scorers=("Probability", "sum"),
-                Projected_Points=("Projected Team Points", "first"),
+    download_csv(
+        df,
+        f"td_edge_{season}_week_{week}.csv",
+    )
+
+
+# ============================================================
+# SPORTSBOOK VALUE RESEARCH
+# ============================================================
+
+elif page == "Best Value Leaderboard":
+    st.title("Best Value Leaderboard")
+
+    df, week, market, model = (
+        prediction_controls(
+            key="value"
+        )
+    )
+
+    df = game_filter(
+        df,
+        "value_game",
+    )
+
+    df = df.sort_values(
+        "Probability",
+        ascending=False,
+    )
+
+    st.caption(
+        "Enter actual American odds manually. "
+        "Estimated edge depends on model accuracy "
+        "and is not proof of profitability."
+    )
+
+    editable = df[
+        [
+            "player_id",
+            "Player",
+            "Team",
+            "Probability",
+        ]
+    ].copy()
+
+    editable["Sportsbook Odds"] = np.nan
+
+    edited = st.data_editor(
+        editable,
+        disabled=[
+            "player_id",
+            "Player",
+            "Team",
+            "Probability",
+        ],
+        column_config={
+            "player_id": None,
+            "Probability": st.column_config.NumberColumn(
+                format="%.4f"
+            ),
+            "Sportsbook Odds": st.column_config.NumberColumn(
+                step=1
+            ),
+        },
+        hide_index=True,
+        use_container_width=True,
+        key=f"value_editor_{season}_{week}_{market}_{model}",
+    )
+
+    edited["Implied Probability"] = edited[
+        "Sportsbook Odds"
+    ].map(implied_probability)
+
+    result = edited.dropna(
+        subset=["Implied Probability"]
+    ).copy()
+
+    if not result.empty:
+        result["Fair Odds"] = result[
+            "Probability"
+        ].map(fair_odds)
+
+        result["Model Probability %"] = (
+            result["Probability"] * 100
+        )
+
+        result["Implied Probability %"] = (
+            result["Implied Probability"] * 100
+        )
+
+        result["Edge (pp)"] = (
+            result["Probability"]
+            - result["Implied Probability"]
+        ) * 100
+
+        result["Estimated EV %"] = [
+            expected_value(p, odds) * 100
+            for p, odds in zip(
+                result["Probability"],
+                result["Sportsbook Odds"],
             )
+        ]
 
-            team_summary[
-                "Average_Probability"
-            ] *= 100
+        result = result.sort_values(
+            "Estimated EV %",
+            ascending=False,
+        )
 
-            team_summary[
-                "Highest_Probability"
-            ] *= 100
-
-            show_table(
-                team_summary.sort_values(
-                    "Expected_Scorers",
-                    ascending=False,
-                ).round(3)
-            )
-
-        with tabs[2]:
-            cutoff = int(
-                frame["Data Cutoff"].max()
-            )
-
-            defense = defensive_report(
-                pbp[pbp["week"] <= cutoff],
-                plays[plays["week"] <= cutoff],
-                summarize_players(
-                    players[
-                        players["week"] <= cutoff
-                    ]
-                ),
-            )
-
-            if not defense.empty:
-                defense = defense[
-                    defense["Defense"].isin(
-                        frame["Opponent"]
-                    )
-                ]
-
-            show_table(
-                defense.round(3)
-            )
-
-        with tabs[3]:
-            if not frame.empty:
-                selected_player = st.selectbox(
+        display_table(
+            result[
+                [
                     "Player",
-                    frame["Player"].tolist(),
-                    key="engine_player",
-                )
+                    "Team",
+                    "Sportsbook Odds",
+                    "Fair Odds",
+                    "Model Probability %",
+                    "Implied Probability %",
+                    "Edge (pp)",
+                    "Estimated EV %",
+                ]
+            ].round(2)
+        )
 
-                selected = frame[
-                    frame["Player"] == selected_player
+        if st.button(
+            "Record Entered Odds and Predictions"
+        ):
+            records = []
+
+            for _, row in result.iterrows():
+                original = df[
+                    df["player_id"]
+                    == row["player_id"]
                 ].iloc[0]
 
-                history = players[
-                    (
-                        players["player_id"]
-                        == selected["player_id"]
-                    )
-                    & (
-                        players["week"]
-                        < week
-                    )
-                ]
-
-                c1, c2, c3 = st.columns(3)
-
-                c1.metric(
-                    "Model Probability",
-                    f'{selected["Probability"] * 100:.2f}%',
+                record = prediction_record(
+                    original,
+                    week,
+                    market,
+                    model,
+                    row["Sportsbook Odds"],
                 )
 
-                c2.metric(
-                    "Fair Odds",
-                    int(selected["Fair Odds"]),
-                )
+                if record["Pregame Verified"]:
+                    records.append(record)
 
-                c3.metric(
-                    "Defense Factor",
-                    f'{selected["Defense Factor"]:.2f}x',
-                )
+            added = save_predictions(records)
 
-                st.line_chart(
-                    history.set_index("week")[
-                        [
-                            "opportunities",
-                            "carries",
-                            "targets",
-                        ]
-                    ]
-                )
-
-                show_table(
-                    history[
-                        [
-                            "week",
-                            "recent_team",
-                            "touchdowns",
-                            "carries",
-                            "targets",
-                            "opportunities",
-                        ]
-                    ]
-                )
-
-        with tabs[4]:
-            columns = [
-                "Player",
-                "Team",
-                "Position",
-            ] + MODELS
-
-            result = probability_display(
-                frame[columns],
-                MODELS,
+            st.success(
+                f"Recorded {added} new predictions."
             )
 
-            show_table(result.round(3))
-
-        with tabs[5]:
-            sportsbook_comparison(
-                frame,
-                market,
-                week,
-                model,
-                "engine_odds",
-            )
-
-        with tabs[6]:
-            st.caption(
-                "Save model probabilities for later "
-                "outcome evaluation. Predictions "
-                "recorded after kickoff are marked "
-                "as retrospective."
-            )
-
-            count = st.number_input(
-                "Number of Ranked Players to Record",
-                min_value=1,
-                max_value=max(
-                    1,
-                    min(100, len(frame)),
-                ),
-                value=min(10, len(frame)),
-            )
-
-            if st.button(
-                "Record Selected Predictions"
-            ):
-                for _, row in frame.head(
-                    count
-                ).iterrows():
-
-                    save_prediction(
-                        season,
-                        week,
-                        row["player_id"],
-                        row["Player"],
-                        row["Team"],
-                        row["Game ID"],
-                        market,
-                        model,
-                        row["Probability"],
-                    )
-
-                st.success(
-                    f"Recorded {count} predictions."
-                )
+        download_csv(
+            result,
+            "sportsbook_value_research.csv",
+        )
 
 
 # ============================================================
@@ -4067,33 +3937,85 @@ elif page in [
 # ============================================================
 
 elif page == "First Touchdown":
-
     st.title("First Touchdown")
 
-    frame, week, model = prediction_page_data(
-        "First TD",
-        "first_td",
+    df, week, market, model = (
+        prediction_controls(
+            default_market="First TD",
+            show_market=False,
+            key="first",
+        )
     )
 
-    st.info(
-        "First-touchdown probabilities are allocated "
-        "at game level using historical coverage "
-        "and relative scoring intensity. Other "
-        "scorers and no-touchdown outcomes retain "
-        "unallocated probability."
+    st.warning(
+        "First-touchdown probabilities are experimental. "
+        "Core models allocate 85% of game probability "
+        "to eligible players. The remaining probability "
+        "represents excluded scorers or no touchdown."
     )
 
-    frame = filter_prediction_games(
-        frame,
-        "first_td",
+    df = game_filter(
+        df,
+        "first_game",
     )
 
-    frame["ATD Probability %"] = (
-        frame[
-            model
-            if model in MODELS
-            else "Usage Probability"
-        ] * 100
+    result = df[
+        [
+            "Player",
+            "Team",
+            "Opponent",
+            "Position",
+            "Probability %",
+            "Fair Odds",
+            "First TD Count",
+            "Projected Team Points",
+            "Confidence Grade",
+            "Roster Status",
+        ]
+    ].sort_values(
+        "Probability %",
+        ascending=False,
+    )
+
+    display_table(
+        result.round(2)
+    )
+
+    download_csv(
+        result,
+        "first_touchdown_research.csv",
+    )
+
+
+# ============================================================
+# MULTIPLE TOUCHDOWNS
+# ============================================================
+
+elif page == "Multiple Touchdowns":
+    st.title("Multiple Touchdowns")
+
+    market = st.selectbox(
+        "Touchdown Market",
+        ["2+ TD", "3+ TD"],
+    )
+
+    df, week, market, model = (
+        prediction_controls(
+            default_market=market,
+            show_market=False,
+            key="multiple",
+        )
+    )
+
+    df = game_filter(
+        df,
+        "multiple_game",
+    )
+
+    st.caption(
+        "Core hybrid estimates combine a Poisson "
+        "touchdown-count model with historical "
+        "multiple-touchdown frequency."
     )
 
     columns = [
@@ -4103,316 +4025,281 @@ elif page == "First Touchdown":
         "Position",
         "Probability %",
         "Fair Odds",
-        "First TD Count",
-        "ATD Probability %",
-        "Projected Team Points",
-        "Roster Status",
-    ]
-
-    show_table(
-        frame[columns].round(3),
-        "first_touchdown_research.csv",
-    )
-
-    st.subheader(
-        "Game-Level Probability Coverage"
-    )
-
-    coverage = frame.groupby(
-        "Game",
-        as_index=False,
-    )["Probability"].sum()
-
-    coverage["Eligible Scorers %"] = (
-        coverage["Probability"] * 100
-    )
-
-    coverage["Other / No TD %"] = (
-        100 - coverage["Eligible Scorers %"]
-    )
-
-    show_table(
-        coverage.drop(
-            columns=["Probability"]
-        ).round(3)
-    )
-
-
-# ============================================================
-# MULTIPLE TOUCHDOWNS
-# ============================================================
-
-elif page == "Multiple Touchdowns":
-
-    st.title("Multiple Touchdowns")
-
-    market = st.selectbox(
-        "Touchdown Market",
-        ["2+ TD", "3+ TD"],
-    )
-
-    frame, week, model = prediction_page_data(
-        market,
-        "multiple",
-    )
-
-    frame = filter_prediction_games(
-        frame,
-        "multiple",
-    )
-
-    base_model = model.replace(
-        " Hybrid",
-        "",
-    )
-
-    if base_model not in MODELS:
-        base_model = "Weighted Consensus"
-
-    suffix = (
-        " Hybrid"
-        if "Hybrid" in model
-        else ""
-    )
-
-    frame["ATD Probability %"] = (
-        frame[base_model] * 100
-    )
-
-    frame["2+ TD Probability %"] = (
-        frame[
-            f"Two::{base_model}{suffix}"
-        ] * 100
-    )
-
-    frame["3+ TD Probability %"] = (
-        frame[
-            f"Three::{base_model}{suffix}"
-        ] * 100
-    )
-
-    frame["2+ TD Fair Odds"] = frame[
-        f"Two::{base_model}{suffix}"
-    ].map(fair_odds)
-
-    frame["3+ TD Fair Odds"] = frame[
-        f"Three::{base_model}{suffix}"
-    ].map(fair_odds)
-
-    frame["Historical 2+ TD Rate %"] = (
-        frame["Historical 2+ TD Rate"] * 100
-    )
-
-    frame["Historical 3+ TD Rate %"] = (
-        frame["Historical 3+ TD Rate"] * 100
-    )
-
-    st.caption(
-        "Multiple-touchdown estimates use Poisson "
-        "tails or a hybrid of Poisson and smoothed "
-        "historical player scoring frequencies."
-    )
-
-    columns = [
-        "Player",
-        "Team",
-        "Opponent",
-        "Position",
-        "ATD Probability %",
-        "2+ TD Probability %",
-        "2+ TD Fair Odds",
-        "3+ TD Probability %",
-        "3+ TD Fair Odds",
-        "Historical 2+ TD Rate %",
-        "Historical 3+ TD Rate %",
+        "Historical 2TD Rate",
+        "Historical 3TD Rate",
         "Goal Line Opportunities",
-        "Roster Status",
+        "Confidence Grade",
     ]
 
-    show_table(
-        frame[columns].round(3),
+    result = df.sort_values(
+        "Probability",
+        ascending=False,
+    )[columns].copy()
+
+    result["Historical 2TD Rate"] *= 100
+    result["Historical 3TD Rate"] *= 100
+
+    display_table(
+        result.round(2)
+    )
+
+    download_csv(
+        result,
         "multiple_touchdown_research.csv",
     )
 
-    sportsbook_comparison(
-        frame,
-        market,
-        week,
-        model,
-        "multiple_odds",
-    )
-
 
 # ============================================================
-# TEAM SCORING PROJECTIONS
+# TEAM SCORING
 # ============================================================
 
 elif page == "Team Scoring Projections":
-
     st.title("Team Scoring Projections")
-
-    weeks = sorted(
-        schedule["week"].unique()
-    )
 
     week = st.selectbox(
         "NFL Week",
-        weeks,
-        index=weeks.index(next_week)
-        if next_week in weeks
-        else 0,
+        sorted(schedule["week"].unique()),
+        index=list(
+            sorted(schedule["week"].unique())
+        ).index(default_week),
     )
 
-    include_market = st.checkbox(
-        "Include Available Market Totals and Spreads",
-        False,
+    cutoff = min(
+        week - 1,
+        latest_week,
     )
 
-    if include_market:
-        st.caption(
-            "Schedule odds may represent closing "
-            "lines rather than timestamped "
-            "pregame snapshots."
-        )
-
-    frame = team_scoring_projections(
+    scoring = team_scoring_history(
         schedule,
-        week,
-        include_market,
+        cutoff,
     )
 
-    if not frame.empty:
-        frame = frame.sort_values(
-            "Projected Points",
-            ascending=False,
+    games = schedule[
+        schedule["week"] == week
+    ]
+
+    rows = []
+
+    for _, game in games.iterrows():
+        home = game["home_team"]
+        away = game["away_team"]
+
+        hp = projected_team_points(
+            scoring,
+            home,
+            away,
+            cutoff,
+            True,
         )
 
-        c1, c2, c3 = st.columns(3)
-
-        c1.metric("Teams", len(frame))
-
-        c2.metric(
-            "Highest Projected Team",
-            frame.iloc[0]["Team"],
+        ap = projected_team_points(
+            scoring,
+            away,
+            home,
+            cutoff,
+            False,
         )
 
-        c3.metric(
-            "Projected Points",
-            f'{frame.iloc[0]["Projected Points"]:.1f}',
-        )
+        rows.append({
+            "Away Team": away,
+            "Home Team": home,
+            "Projected Away Points": ap,
+            "Projected Home Points": hp,
+            "Projected Total": hp + ap,
+            "Projected Home Margin": hp - ap,
+        })
 
-        show_table(
-            frame.round(3),
-            "team_scoring_projections.csv",
-        )
+    result = pd.DataFrame(rows)
 
-        st.bar_chart(
-            frame.set_index("Team")[
-                "Projected Points"
-            ]
-        )
-
-
-# ============================================================
-# MODEL AGREEMENT
-# ============================================================
-
-elif page == "Model Agreement":
-
-    st.title("Model Agreement")
-
-    frame, week, model = prediction_page_data(
-        "Anytime TD",
-        "agreement",
+    display_table(
+        result.round(2)
     )
 
     st.caption(
-        "Agreement measures dispersion between "
-        "models. It is not a validated individual "
-        "prediction confidence interval."
+        "Team scoring projections use historical "
+        "offense and defense scoring averages. "
+        "They do not incorporate live market totals."
     )
 
-    selected = st.multiselect(
-        "Model Agreement",
-        ["High", "Moderate", "Low"],
-        default=[
-            "High",
-            "Moderate",
-            "Low",
+
+# ============================================================
+# MONTE CARLO SIMULATION LAB
+# ============================================================
+
+elif page == "Game Simulation Lab":
+    st.title("Game Simulation Lab")
+
+    df, week, market, model = (
+        prediction_controls(
+            default_market="Anytime TD",
+            show_market=False,
+            key="simulation",
+        )
+    )
+
+    games = sorted(
+        df["game_id"].unique()
+    )
+
+    game = st.selectbox(
+        "Select Game",
+        games,
+    )
+
+    selected = df[
+        df["game_id"] == game
+    ].copy()
+
+    simulations = st.select_slider(
+        "Number of Simulations",
+        options=[
+            1000,
+            5000,
+            10000,
+            25000,
+            50000,
         ],
+        value=10000,
     )
 
-    frame = frame[
-        frame["Model Agreement"].isin(selected)
-    ]
-
-    columns = [
-        "Player",
-        "Team",
-        "Opponent",
-        "Position",
-    ] + MODELS + [
-        "Model Spread",
-        "Model Agreement",
-        "Roster Status",
-    ]
-
-    result = probability_display(
-        frame[columns],
-        MODELS,
+    volatility = st.slider(
+        "Shared Game Volatility",
+        0.0,
+        0.5,
+        0.2,
+        0.05,
     )
 
-    show_table(
-        result.round(3),
-        "model_agreement.csv",
+    st.caption(
+        "Simulations use player touchdown intensities "
+        "with shared game and team scoring factors. "
+        "They do not simulate individual drives, "
+        "clock management or possession sequences."
     )
+
+    if st.button(
+        "Run Game Simulations",
+        type="primary",
+    ):
+        with st.spinner(
+            "Running Monte Carlo simulations..."
+        ):
+            results, pairs = simulate_game(
+                selected,
+                model,
+                simulations,
+                volatility,
+            )
+
+        st.session_state.simulation_results = results
+
+        st.session_state.simulation_pairs = pairs
+
+        st.session_state.simulation_settings = (
+            season,
+            week,
+            game,
+            model,
+            simulations,
+            volatility,
+        )
+
+    if "simulation_results" in st.session_state:
+        st.caption(
+            str(
+                st.session_state.simulation_settings
+            )
+        )
+
+        st.subheader(
+            "Simulated Player Outcomes"
+        )
+
+        display_table(
+            st.session_state.simulation_results
+            .sort_values(
+                "Simulated ATD %",
+                ascending=False,
+            )
+            .round(2)
+        )
+
+        st.subheader(
+            "Joint Touchdown Probability Research"
+        )
+
+        st.caption(
+            "Joint estimates reflect the assumed "
+            "simulation correlation structure, "
+            "which has not been independently validated."
+        )
+
+        display_table(
+            st.session_state.simulation_pairs
+            .sort_values(
+                "Joint TD Probability %",
+                ascending=False,
+            )
+            .round(2)
+        )
 
 
 # ============================================================
 # PLAYER ANALYTICS
 # ============================================================
 
-elif page == "Player Analytics":
+elif page in [
+    "Player Analytics",
+    "Recent Performance",
+]:
+    st.title(page)
 
-    st.title("Player Analytics")
-
-    c1, c2, c3 = st.columns(3)
-
-    positions = c1.multiselect(
+    positions = st.multiselect(
         "Positions",
         POSITIONS,
-        default=POSITIONS[:4],
+        default=["QB", "RB", "WR", "TE"],
     )
 
-    teams = c2.multiselect(
+    teams = st.multiselect(
         "Teams",
-        sorted(metadata["Team"].unique()),
+        sorted(summary["Team"].unique()),
     )
 
-    search = c3.text_input(
+    search = st.text_input(
         "Search Player"
     )
 
-    minimum = st.slider(
-        "Minimum Games",
-        1,
-        17,
-        3,
-    )
+    source = players.copy()
 
-    frame = metadata[
-        metadata["Position"].isin(positions)
-        & (metadata["Games"] >= minimum)
-    ].copy()
+    if page == "Recent Performance":
+        window = st.slider(
+            "Recent Weeks",
+            1,
+            10,
+            4,
+        )
+
+        source = source[
+            source["week"] >= latest_week - window + 1
+        ]
+
+    result = summarize_players(source)
+
+    if result.empty:
+        st.stop()
+
+    result = result[
+        result["Position"].isin(positions)
+    ]
 
     if teams:
-        frame = frame[
-            frame["Team"].isin(teams)
+        result = result[
+            result["Team"].isin(teams)
         ]
 
     if search:
-        frame = frame[
-            frame["Player"].str.contains(
+        result = result[
+            result["Player"].str.contains(
                 search,
                 case=False,
                 regex=False,
@@ -4420,105 +4307,80 @@ elif page == "Player Analytics":
             )
         ]
 
-    sort_column = st.selectbox(
+    minimum = st.slider(
+        "Minimum Games",
+        1,
+        10,
+        1,
+    )
+
+    result = result[
+        result["Games"] >= minimum
+    ]
+
+    sort_by = st.selectbox(
         "Sort By",
         [
             "Touchdowns",
-            "TD Frequency %",
+            "TD Rate %",
+            "Carries/Game",
+            "Targets/Game",
             "Opportunities/Game",
-            "Carries",
-            "Targets",
-            "Rushing_Yards",
-            "Receiving_Yards",
         ],
     )
 
-    frame = frame.sort_values(
-        sort_column,
+    result = result.sort_values(
+        sort_by,
         ascending=False,
     )
 
-    show_table(
-        frame.drop(
-            columns=["player_id"]
-        ).round(3),
-        "player_analytics.csv",
+    display_table(
+        result.round(2)
     )
 
-    if not frame.empty:
+    if not result.empty:
         selected = st.selectbox(
-            "Player Detail",
-            frame["Player"].tolist(),
+            "Player Game Log",
+            result["player_id"],
+            format_func=lambda pid: (
+                result.loc[
+                    result["player_id"] == pid,
+                    "Player",
+                ].iloc[0]
+            ),
         )
 
-        player_id = frame[
-            frame["Player"] == selected
-        ].iloc[0]["player_id"]
+        log = players[
+            players["player_id"] == selected
+        ].sort_values("week")
 
-        history = players[
-            players["player_id"] == player_id
-        ]
-
-        st.line_chart(
-            history.set_index("week")[
+        display_table(
+            log[
                 [
+                    "week",
+                    "recent_team",
                     "carries",
                     "targets",
-                    "opportunities",
+                    "rushing_yards",
+                    "receiving_yards",
+                    "Touchdowns",
                 ]
             ]
         )
 
-        st.bar_chart(
-            history.set_index("week")[
-                "touchdowns"
+        st.line_chart(
+            log.set_index("week")[
+                [
+                    "carries",
+                    "targets",
+                ]
             ]
         )
 
-
-# ============================================================
-# RECENT PERFORMANCE
-# ============================================================
-
-elif page == "Recent Performance":
-
-    st.title("Recent Performance")
-
-    window = st.slider(
-        "Recent Weeks",
-        1,
-        10,
-        4,
+    download_csv(
+        result,
+        "player_analytics.csv",
     )
-
-    positions = st.multiselect(
-        "Positions",
-        POSITIONS,
-        default=POSITIONS[:4],
-    )
-
-    recent = players[
-        (
-            players["week"]
-            >= latest_week - window + 1
-        )
-        & players["position"].isin(positions)
-    ]
-
-    frame = summarize_players(recent)
-
-    if not frame.empty:
-        frame = frame.sort_values(
-            "Touchdowns",
-            ascending=False,
-        )
-
-        show_table(
-            frame.drop(
-                columns=["player_id"]
-            ).round(3),
-            "recent_performance.csv",
-        )
 
 
 # ============================================================
@@ -4526,50 +4388,76 @@ elif page == "Recent Performance":
 # ============================================================
 
 elif page == "Red Zone Report":
-
     st.title("Red Zone Report")
 
+    with st.spinner(
+        "Loading red-zone data..."
+    ):
+        opportunities = build_opportunities(
+            season
+        )
+
     window = st.slider(
-        "Weeks to Analyze",
+        "Weeks Included",
         1,
         latest_week,
-        min(4, latest_week),
-    )
+        latest_week,
+    ) if latest_week > 1 else 1
 
-    recent = plays[
-        plays["week"] >= latest_week - window + 1
+    df = opportunities[
+        opportunities["week"] >= latest_week - window + 1
     ]
 
-    frame = red_zone_report(
-        recent,
-        metadata,
+    result = df.groupby(
+        "player_id"
+    ).agg(
+        Opportunities=("Opportunity", "sum"),
+        Red_Zone_Opportunities=("Red Zone", "sum"),
+        Goal_Line_Opportunities=("Goal Line", "sum"),
+        Red_Zone_Carries=("Red Zone Carry", "sum"),
+        Red_Zone_Targets=("Red Zone Target", "sum"),
+        Goal_Line_Carries=("Goal Line Carry", "sum"),
+        Goal_Line_Targets=("Goal Line Target", "sum"),
+        Touchdowns=("TD", "sum"),
+    ).reset_index()
+
+    result = result.merge(
+        summary[
+            [
+                "player_id",
+                "Player",
+                "Team",
+                "Position",
+            ]
+        ],
+        on="player_id",
+        how="left",
     )
 
-    if not frame.empty:
+    sort_by = st.selectbox(
+        "Sort By",
+        [
+            "Red_Zone_Opportunities",
+            "Goal_Line_Opportunities",
+            "Red_Zone_Carries",
+            "Red_Zone_Targets",
+            "Goal_Line_Carries",
+            "Goal_Line_Targets",
+        ],
+    )
 
-        positions = st.multiselect(
-            "Positions",
-            POSITIONS,
-            default=POSITIONS[:4],
-        )
+    result = result.sort_values(
+        sort_by,
+        ascending=False,
+    )
 
-        frame = frame[
-            frame["Position"].isin(positions)
-        ]
-
-        teams = st.multiselect(
-            "Teams",
-            sorted(frame["Team"].unique()),
-        )
-
-        if teams:
-            frame = frame[
-                frame["Team"].isin(teams)
-            ]
-
-        sort_column = st.selectbox(
-            "Sort By",
+    display_table(
+        result[
             [
+                "Player",
+                "Team",
+                "Position",
+                "Opportunities",
                 "Red_Zone_Opportunities",
                 "Goal_Line_Opportunities",
                 "Red_Zone_Carries",
@@ -4577,20 +4465,14 @@ elif page == "Red Zone Report":
                 "Goal_Line_Carries",
                 "Goal_Line_Targets",
                 "Touchdowns",
-            ],
-        )
+            ]
+        ]
+    )
 
-        frame = frame.sort_values(
-            sort_column,
-            ascending=False,
-        )
-
-        show_table(
-            frame.drop(
-                columns=["player_id"]
-            ),
-            "red_zone_report.csv",
-        )
+    download_csv(
+        result,
+        "red_zone_report.csv",
+    )
 
 
 # ============================================================
@@ -4598,224 +4480,237 @@ elif page == "Red Zone Report":
 # ============================================================
 
 elif page == "Defensive Matchups":
-
     st.title("Defensive Matchups")
 
-    window = st.slider(
-        "Weeks to Analyze",
-        1,
-        latest_week,
-        latest_week,
+    opportunities = build_opportunities(
+        season
     )
 
-    start = latest_week - window + 1
-
-    frame = defensive_report(
-        pbp[pbp["week"] >= start],
-        plays[plays["week"] >= start],
-        metadata,
-    )
-
-    if not frame.empty:
-
-        positions = st.multiselect(
-            "Positions",
-            POSITIONS,
-            default=POSITIONS[:4],
-        )
-
-        frame = frame[
-            frame["Position"].isin(positions)
-        ]
-
-        defenses = st.multiselect(
-            "Defenses",
-            sorted(frame["Defense"].unique()),
-        )
-
-        if defenses:
-            frame = frame[
-                frame["Defense"].isin(defenses)
-            ]
-
-        st.caption(
-            "A indicates a relatively favorable "
-            "scoring matchup based on historical "
-            "touchdowns allowed to the position."
-        )
-
-        show_table(
-            frame.sort_values(
-                "TDs/Game",
-                ascending=False,
-            ).round(3),
-            "defensive_matchups.csv",
-        )
-
-
-# ============================================================
-# TEAM OPPORTUNITY SHARE
-# ============================================================
-
-elif page == "Team Opportunity Share":
-
-    st.title("Team Opportunity Share")
+    pbp = load_pbp(season)
 
     window = st.slider(
         "Recent Weeks",
         1,
         latest_week,
-        min(4, latest_week),
+        latest_week,
+    ) if latest_week > 1 else 1
+
+    cutoff = latest_week - window + 1
+
+    position = st.selectbox(
+        "Position",
+        POSITIONS,
+        index=1,
     )
 
-    recent = plays[
-        plays["week"] >= latest_week - window + 1
+    metadata = summary[
+        [
+            "player_id",
+            "Position",
+        ]
     ]
 
-    frame = red_zone_report(
-        recent,
+    df = opportunities[
+        opportunities["week"] >= cutoff
+    ].merge(
         metadata,
+        on="player_id",
+        how="left",
     )
 
-    if not frame.empty:
+    df = df[
+        df["Position"] == position
+    ]
 
-        for numerator, label in [
-            (
-                "Opportunities",
-                "Opportunity Share %",
-            ),
-            (
-                "Red_Zone_Opportunities",
-                "Red Zone Share %",
-            ),
-            (
-                "Goal_Line_Opportunities",
-                "Goal Line Share %",
-            ),
-        ]:
-            totals = frame.groupby(
-                "Team"
-            )[numerator].transform("sum")
+    games = pbp[
+        pbp["week"] >= cutoff
+    ].groupby(
+        "defteam"
+    )["game_id"].nunique()
 
-            frame[label] = (
-                100
-                * frame[numerator]
-                / totals.replace(0, np.nan)
-            ).fillna(0)
+    result = df.groupby(
+        "defteam"
+    ).agg(
+        TDs_Allowed=("TD", "sum"),
+        Opportunities_Allowed=("Opportunity", "sum"),
+        Red_Zone_Allowed=("Red Zone", "sum"),
+        Goal_Line_Allowed=("Goal Line", "sum"),
+    ).reindex(
+        games.index,
+        fill_value=0,
+    ).reset_index()
 
-        team = st.selectbox(
-            "Team",
-            ["All Teams"]
-            + sorted(frame["Team"].unique()),
-        )
+    result["Games"] = result[
+        "defteam"
+    ].map(games)
 
-        if team != "All Teams":
-            frame = frame[
-                frame["Team"] == team
-            ]
+    result["TDs Allowed/Game"] = (
+        result["TDs_Allowed"]
+        / result["Games"]
+    )
 
-        show_table(
-            frame.sort_values(
-                "Opportunity Share %",
-                ascending=False,
-            ).drop(
-                columns=["player_id"]
-            ).round(3),
-            "team_opportunity_share.csv",
-        )
+    result["Red Zone/Game"] = (
+        result["Red_Zone_Allowed"]
+        / result["Games"]
+    )
+
+    result["Goal Line/Game"] = (
+        result["Goal_Line_Allowed"]
+        / result["Games"]
+    )
+
+    result["Matchup Percentile"] = (
+        result["TDs Allowed/Game"]
+        .rank(pct=True)
+        * 100
+    )
+
+    result["Matchup Grade"] = np.select(
+        [
+            result["Matchup Percentile"] >= 80,
+            result["Matchup Percentile"] >= 60,
+            result["Matchup Percentile"] >= 40,
+            result["Matchup Percentile"] >= 20,
+        ],
+        ["A", "B", "C", "D"],
+        default="F",
+    )
+
+    result = result.sort_values(
+        "TDs Allowed/Game",
+        ascending=False,
+    )
+
+    st.caption(
+        "An A matchup grade indicates historically "
+        "higher touchdown allowance to the selected "
+        "position, not a guaranteed favorable outcome."
+    )
+
+    display_table(
+        result.round(2)
+    )
+
+    st.bar_chart(
+        result.set_index(
+            "defteam"
+        )["TDs Allowed/Game"]
+    )
 
 
 # ============================================================
-# WORKLOAD TRENDS / BREAKOUT DETECTOR
+# OPPORTUNITY SHARE AND WORKLOAD
 # ============================================================
 
 elif page in [
+    "Team Opportunity Share",
     "Workload Trends",
     "Breakout Detector",
 ]:
-
     st.title(page)
 
-    frame, week, model = prediction_page_data(
-        "Anytime TD",
-        "workload",
+    df, week, market, model = (
+        prediction_controls(
+            default_market="Anytime TD",
+            show_market=False,
+            key="workload",
+        )
     )
 
-    frame["Workload Trend"] = pd.cut(
-        frame["Workload Change %"],
-        bins=[
-            -np.inf,
-            -25,
-            -10,
-            10,
-            25,
-            np.inf,
-        ],
-        labels=[
-            "Strong Decline",
-            "Declining",
-            "Stable",
-            "Increasing",
-            "Strong Increase",
-        ],
+    df = game_filter(
+        df,
+        "workload_game",
     )
 
-    frame["Breakout Research Score"] = (
-        frame["Workload Change %"].clip(-50, 100)
-        * 0.30
-        + frame["Red Zone Share %"] * 0.30
-        + frame["Goal Line Share %"] * 0.25
-        + frame["Probability %"] * 0.15
-    )
+    result = df.copy()
 
-    if page == "Breakout Detector":
-
-        minimum_change = st.slider(
-            "Minimum Workload Increase %",
-            0,
-            100,
-            10,
+    for column in [
+        "Opportunity Share",
+        "Red Zone Share",
+        "Goal Line Share",
+    ]:
+        result[column + " %"] = (
+            result[column] * 100
         )
 
-        frame = frame[
-            frame["Workload Change %"]
-            >= minimum_change
-        ]
+    result["Projected Opportunities"] = (
+        result["Projected Carries"]
+        + result["Projected Targets"]
+    )
 
-        frame = frame.sort_values(
+    result["Season Opportunities/Game"] = (
+        result["Carries Per Game"]
+        + result["Targets Per Game"]
+    )
+
+    result["Recent Opportunities/Game"] = (
+        result["Recent Carries Per Game"]
+        + result["Recent Targets Per Game"]
+    )
+
+    result["Breakout Research Score"] = (
+        0.40
+        * np.clip(
+            result["Workload Change %"],
+            -50,
+            50,
+        )
+        + 0.25
+        * result["Red Zone Share %"]
+        + 0.20
+        * result["Goal Line Share %"]
+        + 0.15
+        * result["Probability %"]
+    )
+
+    columns = [
+        "Player",
+        "Team",
+        "Position",
+        "Season Opportunities/Game",
+        "Recent Opportunities/Game",
+        "Projected Opportunities",
+        "Workload Change %",
+        "Opportunity Share %",
+        "Red Zone Share %",
+        "Goal Line Share %",
+        "Probability %",
+    ]
+
+    if page == "Breakout Detector":
+        columns.append(
+            "Breakout Research Score"
+        )
+
+        result = result.sort_values(
             "Breakout Research Score",
             ascending=False,
         )
 
         st.caption(
-            "The breakout score is an exploratory "
-            "ranking heuristic, not a calibrated "
-            "touchdown probability."
+            "The breakout score is a descriptive "
+            "research heuristic, not a validated "
+            "probability of future breakout performance."
         )
 
-    else:
-        frame = frame.sort_values(
+    elif page == "Workload Trends":
+        result = result.sort_values(
             "Workload Change %",
             ascending=False,
         )
 
-    columns = [
-        "Player",
-        "Team",
-        "Opponent",
-        "Position",
-        "Season Opportunities/Game",
-        "Recent Opportunities/Game",
-        "Workload Change %",
-        "Workload Trend",
-        "Red Zone Share %",
-        "Goal Line Share %",
-        "Probability %",
-        "Breakout Research Score",
-    ]
+    else:
+        result = result.sort_values(
+            "Opportunity Share %",
+            ascending=False,
+        )
 
-    show_table(
-        frame[columns].round(3),
+    display_table(
+        result[columns].round(2)
+    )
+
+    download_csv(
+        result,
         "workload_research.csv",
     )
 
@@ -4825,75 +4720,72 @@ elif page in [
 # ============================================================
 
 elif page == "ATD Calculator":
+    st.title("ATD Calculator")
 
-    st.title("Touchdown Probability Calculator")
-
-    c1, c2 = st.columns(2)
-
-    probability = c1.number_input(
-        "Estimated Probability (%)",
-        min_value=0.01,
-        max_value=99.99,
-        value=30.0,
-        step=0.5,
+    probability = st.slider(
+        "Estimated Touchdown Probability (%)",
+        1.0,
+        99.0,
+        40.0,
+        0.5,
     ) / 100
 
-    odds = c2.number_input(
+    odds = st.number_input(
         "American Odds",
-        value=200,
-        step=5,
+        value=150,
+        step=10,
     )
 
     implied = implied_probability(odds)
 
-    if pd.isna(implied):
-        st.warning(
-            "American odds must be at least +100 "
-            "or at most -100."
-        )
+    a, b, c = st.columns(3)
 
-    else:
-        c1, c2, c3, c4 = st.columns(4)
+    a.metric(
+        "Model Probability",
+        f"{probability * 100:.2f}%",
+    )
 
-        c1.metric(
-            "Fair Odds",
-            fair_odds(probability),
-        )
+    b.metric(
+        "Fair Odds",
+        f"{fair_odds(probability):+d}",
+    )
 
-        c2.metric(
-            "Implied Probability",
-            f"{implied * 100:.2f}%",
-        )
+    c.metric(
+        "Implied Probability",
+        (
+            f"{implied * 100:.2f}%"
+            if np.isfinite(implied)
+            else "Invalid odds"
+        ),
+    )
 
-        c3.metric(
+    if np.isfinite(implied):
+        a, b = st.columns(2)
+
+        a.metric(
             "Probability Difference",
-            f"{(probability - implied) * 100:+.2f} pp",
+            f"{(probability-implied)*100:.2f} pp",
         )
 
-        c4.metric(
-            "Estimated EV",
-            f"{expected_value(probability, odds) * 100:+.2f}%",
-        )
-
-        st.caption(
-            "Expected value is conditional on the "
-            "estimated probability being accurate."
+        b.metric(
+            "Estimated Expected Value",
+            f"{expected_value(probability, odds)*100:.2f}%",
         )
 
     st.subheader(
-        "Poisson Multiple-Touchdown Estimates"
+        "Poisson Multiple-TD Estimates"
     )
 
-    c1, c2 = st.columns(2)
+    a, b = st.columns(2)
 
-    c1.metric(
-        "2+ TD Probability",
-        f"{poisson_tail(probability, 2) * 100:.2f}%",
+    a.metric(
+        "2+ Touchdowns",
+        f"{float(poisson_tail(probability,2))*100:.2f}%",
     )
 
-    c2.metric(
-        "3+ TD Probability",
-        f"{poisson_tail(probability, 3) * 100:.2f}%",
+    b.metric(
+        "3+ Touchdowns",
+        f"{float(poisson_tail(probability,3))*100:.2f}%",
     )
 
 
@@ -4902,165 +4794,128 @@ elif page == "ATD Calculator":
 # ============================================================
 
 elif page == "Historical Backtesting":
-
     st.title("Historical Backtesting")
 
     st.caption(
-        "Chronological walk-forward evaluation. "
-        "Predictions use earlier weeks only. "
-        "Adaptive training uses earlier evaluated "
-        "observations."
+        "Chronological evaluation. Every weekly feature "
+        "set uses earlier weeks only. Machine learning, "
+        "adaptive weights and calibration use earlier "
+        "evaluated observations."
     )
 
-    seasons = st.multiselect(
+    selected_seasons = st.multiselect(
         "Seasons to Test",
-        list(range(current_year, 2017, -1)),
-        default=list(
-            range(
-                current_year,
-                current_year - 3,
-                -1,
-            )
-        ),
+        seasons,
+        default=seasons[:3],
     )
 
     positions = st.multiselect(
         "Positions",
         POSITIONS,
-        default=POSITIONS[:4],
+        default=["QB", "RB", "WR", "TE"],
     )
 
     population = st.selectbox(
         "Evaluation Population",
         [
             "Pregame Eligible Players",
-            "Observed Participants",
+            "Actual Participants Only",
         ],
     )
 
-    st.caption(
-        "Pregame eligibility is estimated from "
-        "prior participation and prior-week "
-        "rosters. Missing player statistics count "
-        "as no touchdown in that population. "
-        "This is not sportsbook settlement logic."
-    )
+    a, b = st.columns(2)
 
-    c1, c2 = st.columns(2)
-
-    minimum = c1.slider(
+    minimum = a.slider(
         "Minimum Prior Games",
         1,
         10,
         3,
     )
 
-    window = c2.slider(
+    window = b.slider(
         "Recent Window",
-        1,
-        10,
+        2,
+        8,
         4,
     )
 
     require_recent = st.checkbox(
         "Require Recent Participation",
-        True,
+        value=True,
+    )
+
+    roster_filter = st.checkbox(
+        "Use Prior-Week Roster Eligibility",
+        value=True,
+    )
+
+    use_ml = st.checkbox(
+        "Include Machine Learning Models",
+        value=False,
+        disabled=not ML_AVAILABLE,
+    )
+
+    st.caption(
+        "Machine learning increases processing time. "
+        "Start with two or three seasons on free hosting."
     )
 
     if st.button(
         "Run Multi-Season Backtest",
         type="primary",
     ):
-
-        if not seasons or not positions:
-            st.warning(
+        if not selected_seasons or not positions:
+            st.error(
                 "Select seasons and positions."
             )
 
         else:
-            parts = []
-            failures = []
-
-            progress = st.progress(0)
-
-            for index, test_season in enumerate(
-                sorted(seasons)
-            ):
+            try:
                 with st.spinner(
-                    f"Evaluating {test_season}..."
+                    "Building chronological datasets "
+                    "and evaluating models..."
                 ):
-                    try:
-                        result = raw_backtest(
-                            test_season,
-                            tuple(positions),
-                            minimum,
-                            window,
-                            require_recent,
-                            population,
-                        )
-
-                        if not result.empty:
-                            parts.append(result)
-
-                    except Exception as error:
-                        failures.append(
-                            f"{test_season}: {error}"
-                        )
-
-                progress.progress(
-                    (index + 1) / len(seasons)
-                )
-
-            if failures:
-                st.warning(
-                    "Some seasons could not be loaded."
-                )
-
-                st.write(failures)
-
-            if parts:
-                raw = pd.concat(
-                    parts,
-                    ignore_index=True,
-                )
-
-                with st.spinner(
-                    "Training adaptive models chronologically..."
-                ):
-                    result = walk_forward_training(
-                        raw
+                    result = walk_forward_evaluation(
+                        tuple(sorted(selected_seasons)),
+                        window,
+                        minimum,
+                        tuple(positions),
+                        require_recent,
+                        roster_filter,
+                        population
+                        == "Actual Participants Only",
+                        use_ml,
                     )
 
-                st.session_state.backtest_data = (
-                    result
-                )
+                st.session_state.backtest = result
 
                 st.session_state.backtest_settings = {
-                    "seasons": sorted(seasons),
-                    "positions": positions,
-                    "minimum": minimum,
-                    "window": window,
-                    "population": population,
-                    "require_recent": require_recent,
+                    "Seasons": sorted(
+                        selected_seasons
+                    ),
+                    "Positions": positions,
+                    "Minimum Games": minimum,
+                    "Recent Window": window,
+                    "Population": population,
+                    "Machine Learning": use_ml,
                 }
 
-            else:
-                st.warning(
-                    "No historical observations "
-                    "were generated."
+            except Exception as exc:
+                st.error(
+                    f"Backtest failed: {exc}"
                 )
 
-    data = st.session_state.backtest_data
+    data = st.session_state.backtest
 
-    if not data.empty:
+    if data.empty:
+        st.info(
+            "Run the multi-season backtest."
+        )
 
+    else:
         st.caption(
-            "Displayed settings: "
-            + json.dumps(
-                st.session_state.get(
-                    "backtest_settings",
-                    {},
-                )
+            str(
+                st.session_state.backtest_settings
             )
         )
 
@@ -5070,183 +4925,289 @@ elif page == "Historical Backtesting":
         )
 
         minimum_training = st.checkbox(
-            "Require at least 200 earlier training observations",
-            True,
+            "Require at least 500 earlier observations",
+            value=True,
         )
 
-        evaluation = data.copy()
+        evaluated = data.copy()
 
         if minimum_training:
-            evaluation = evaluation[
-                evaluation[
-                    "Earlier Training Observations"
-                ] >= 200
+            evaluated = evaluated[
+                evaluated["Training Observations"] >= 500
             ]
 
-        if evaluation.empty:
+        models = available_models(
+            evaluated,
+            market,
+        )
+
+        selected_models = st.multiselect(
+            "Models to Compare",
+            models,
+            default=models,
+        )
+
+        leaderboard = model_leaderboard(
+            evaluated,
+            market,
+            selected_models,
+        )
+
+        if leaderboard.empty:
             st.warning(
-                "Insufficient observations."
+                "No common evaluation sample for "
+                "the selected models. Try fewer models."
             )
 
         else:
-            results = evaluate_models(
-                evaluation,
-                market,
+            best = leaderboard.iloc[0]
+
+            a, b, c = st.columns(3)
+
+            a.metric(
+                "Comparable Observations",
+                int(best["Observations"]),
             )
 
-            if not results.empty:
+            b.metric(
+                "Best Model",
+                best["Model"],
+            )
 
-                c1, c2, c3 = st.columns(3)
+            c.metric(
+                "Best Brier Score",
+                f"{best['Brier Score']:.5f}",
+            )
 
-                c1.metric(
-                    "Observations",
-                    f"{len(evaluation):,}",
+            st.subheader(
+                "Overall Model Leaderboard"
+            )
+
+            display_table(
+                leaderboard.round(5)
+            )
+
+            st.bar_chart(
+                leaderboard.set_index(
+                    "Model"
+                )["Brier Score"]
+            )
+
+            st.subheader(
+                "Results by Season"
+            )
+
+            season_rows = []
+
+            for yr, group in evaluated.groupby(
+                "Season"
+            ):
+                scores = model_leaderboard(
+                    group,
+                    market,
+                    selected_models,
                 )
 
-                c2.metric(
-                    "Best Model",
-                    results.iloc[0]["Model"],
-                )
-
-                c3.metric(
-                    "Best Brier Score",
-                    f'{results.iloc[0]["Brier Score"]:.5f}',
-                )
-
-                st.subheader(
-                    "Overall Model Leaderboard"
-                )
-
-                show_table(
-                    results.round(5),
-                    "model_leaderboard.csv",
-                )
-
-                st.bar_chart(
-                    results.set_index("Model")[
-                        "Brier Score"
-                    ]
-                )
-
-                st.subheader(
-                    "Season-by-Season Results"
-                )
-
-                season_results = []
-
-                for test_season, group in evaluation.groupby(
-                    "Season"
-                ):
-                    table = evaluate_models(
-                        group,
-                        market,
-                    )
-
-                    table.insert(
+                if not scores.empty:
+                    scores.insert(
                         0,
                         "Season",
-                        test_season,
+                        yr,
                     )
 
-                    season_results.append(table)
+                    season_rows.append(scores)
 
-                show_table(
+            if season_rows:
+                display_table(
                     pd.concat(
-                        season_results,
+                        season_rows,
                         ignore_index=True,
                     ).round(5)
                 )
 
-                st.subheader(
-                    "Probability Reliability"
-                )
+        st.caption(
+            "Pregame eligibility is estimated from "
+            "historical participation and roster records. "
+            "Missing player statistics count as zero "
+            "touchdowns in that evaluation population. "
+            "This differs from sportsbook void rules."
+        )
 
-                selected = st.selectbox(
-                    "Reliability Model",
-                    results["Model"].tolist(),
-                )
+        download_csv(
+            data,
+            "td_edge_20_backtest.csv",
+        )
 
-                column = market_column(
-                    market,
-                    selected,
-                )
 
-                reliability = reliability_table(
-                    evaluation,
-                    column,
-                    actual_column_for_market(
-                        market
-                    ),
-                    10,
-                )
+# ============================================================
+# MACHINE LEARNING LAB
+# ============================================================
 
-                show_table(
-                    reliability.round(4)
-                )
+elif page == "Machine Learning Lab":
+    st.title("Machine Learning Lab")
 
-                st.caption(
-                    "Intervals describe historical "
-                    "observed rates within probability "
-                    "bands, not individual player "
-                    "prediction uncertainty."
-                )
+    if not ML_AVAILABLE:
+        st.warning(
+            "Add scikit-learn to requirements.txt "
+            "to enable this page."
+        )
 
-                st.subheader(
-                    "Baseline Comparison"
-                )
+        st.stop()
 
-                actual = evaluation[
-                    actual_column_for_market(market)
-                ]
+    data = st.session_state.backtest
 
-                if market == "Anytime TD":
-                    baseline = evaluation[
-                        "Historical Position Baseline"
-                    ]
+    if data.empty:
+        st.info(
+            "Run Historical Backtesting first, "
+            "with machine learning enabled."
+        )
 
-                    baseline_brier = brier_score(
-                        actual,
-                        baseline,
-                    )
+        st.stop()
 
-                    best_brier = results.iloc[0][
-                        "Brier Score"
-                    ]
+    market = st.selectbox(
+        "Evaluation Market",
+        MARKETS,
+    )
 
-                    skill = 1 - safe_div(
-                        best_brier,
-                        baseline_brier,
-                        1,
-                    )
+    models = [
+        "Logistic Regression",
+        "Gradient Boosting",
+        "Machine Learning Ensemble",
+        "Weighted Consensus",
+        "Workload Model",
+        "Historical Position Baseline",
+    ]
 
-                    c1, c2 = st.columns(2)
+    available = [
+        m for m in models
+        if probability_column(
+            market,
+            m,
+        ) in data.columns
+    ]
 
-                    c1.metric(
-                        "Historical Position Baseline",
-                        f"{baseline_brier:.5f}",
-                    )
+    if not any(
+        m in available
+        for m in [
+            "Logistic Regression",
+            "Gradient Boosting",
+        ]
+    ):
+        st.info(
+            "Run a backtest with "
+            "Include Machine Learning Models checked."
+        )
 
-                    c2.metric(
-                        "Brier Skill Score",
-                        f"{skill * 100:.2f}%",
-                    )
+        st.stop()
 
-                else:
-                    st.caption(
-                        "A market-specific historical "
-                        "baseline is required for "
-                        "comparable skill estimates."
-                    )
+    leaderboard = model_leaderboard(
+        data,
+        market,
+        available,
+    )
 
-                st.subheader(
-                    "Historical Observation Export"
-                )
+    st.subheader(
+        "Out-of-Sample Machine Learning Results"
+    )
 
-                export_csv(
-                    evaluation,
-                    "td_edge_historical_observations.csv",
-                    key="historical_export",
-                )
+    display_table(
+        leaderboard.round(5)
+    )
+
+    if not leaderboard.empty:
+        st.bar_chart(
+            leaderboard.set_index(
+                "Model"
+            )["Brier Score"]
+        )
+
+    holdout = st.selectbox(
+        "Diagnostic Holdout Season",
+        sorted(
+            data["Season"].unique()
+        ),
+        index=len(
+            data["Season"].unique()
+        ) - 1,
+    )
+
+    train = data[
+        data["Season"] < holdout
+    ]
+
+    test = data[
+        data["Season"] == holdout
+    ]
+
+    if len(train) >= 500 and not test.empty:
+        fitted = fit_ml_models(
+            train,
+            market,
+        )
+
+        logistic = fitted.get(
+            "Logistic Regression"
+        )
+
+        if logistic is not None:
+            coefficients = logistic.named_steps[
+                "logisticregression"
+            ].coef_[0]
+
+            importance = pd.DataFrame({
+                "Feature": FEATURES,
+                "Standardized Coefficient": coefficients,
+                "Absolute Coefficient": np.abs(
+                    coefficients
+                ),
+            }).sort_values(
+                "Absolute Coefficient",
+                ascending=False,
+            )
+
+            st.subheader(
+                "Logistic Regression Diagnostics"
+            )
+
+            display_table(
+                importance.round(5)
+            )
+
+            st.caption(
+                "Coefficients describe associations "
+                "within the fitted model. They do not "
+                "establish causal relationships."
+            )
+
+        frozen = apply_ml_models(
+            test,
+            fitted,
+            market,
+        )
+
+        rows = []
+
+        for model in fitted:
+            column = probability_column(
+                market,
+                model,
+            )
+
+            rows.append({
+                "Model": model,
+                **model_metrics(
+                    frozen[actual_column(market)],
+                    frozen[column],
+                ),
+            })
+
+        st.subheader(
+            "Frozen Prior-Season Model Test"
+        )
+
+        display_table(
+            pd.DataFrame(rows).round(5)
+        )
 
 
 # ============================================================
@@ -5254,225 +5215,180 @@ elif page == "Historical Backtesting":
 # ============================================================
 
 elif page == "Calibration Lab":
-
     st.title("Calibration Lab")
 
-    data = st.session_state.backtest_data
+    data = st.session_state.backtest
 
     if data.empty:
         st.info(
             "Run Historical Backtesting first."
         )
 
-    else:
+        st.stop()
 
-        market = st.selectbox(
-            "Market",
-            MARKETS,
+    market = st.selectbox(
+        "Market",
+        MARKETS,
+    )
+
+    model = st.selectbox(
+        "Model",
+        available_models(
+            data,
+            market,
+        ),
+    )
+
+    position_specific = st.checkbox(
+        "Position-Specific Calibration",
+        value=True,
+    )
+
+    bins = st.slider(
+        "Calibration Bins",
+        5,
+        20,
+        10,
+    )
+
+    if st.button(
+        "Run Walk-Forward Calibration",
+        type="primary",
+    ):
+        frames = []
+        prior = []
+
+        column = probability_column(
+            market,
+            model,
         )
 
-        columns = market_probability_columns(
-            market
+        valid = data.dropna(
+            subset=[column]
         )
 
-        selected_column = st.selectbox(
-            "Model",
-            columns,
-            format_func=clean_model_name,
-        )
-
-        position_specific = st.checkbox(
-            "Use Position-Specific Calibration",
-            True,
-        )
-
-        bins = st.slider(
-            "Calibration Bins",
-            5,
-            20,
-            10,
-        )
-
-        actual_column = actual_column_for_market(
-            market
-        )
-
-        if st.button(
-            "Run Walk-Forward Calibration",
-            type="primary",
+        for (_, _), block in valid.groupby(
+            ["Season", "Week"],
+            sort=True,
         ):
-            prior = []
-            results = []
-
-            for (_, _), group in data.groupby(
-                ["Season", "Week"],
-                sort=True,
-            ):
-                group = group.copy()
-
-                training = (
-                    pd.concat(
-                        prior,
-                        ignore_index=True,
-                    )
-                    if prior
-                    else pd.DataFrame()
+            train = (
+                pd.concat(
+                    prior,
+                    ignore_index=True,
                 )
+                if prior
+                else valid.iloc[0:0]
+            )
 
-                if len(training) >= 200:
+            if len(train) >= 200:
+                block = block.copy()
 
-                    calibration = fit_calibration(
-                        training,
-                        selected_column,
-                        actual_column,
+                block["Calibrated"] = (
+                    calibrate_probabilities(
+                        train,
+                        block,
+                        market,
+                        model,
                         bins,
                         position_specific,
                     )
-
-                    group["Raw"] = group[
-                        selected_column
-                    ]
-
-                    group["Calibrated"] = (
-                        apply_calibration(
-                            group,
-                            selected_column,
-                            calibration,
-                            bins,
-                        )
-                    )
-
-                    results.append(group)
-
-                prior.append(group)
-
-            if results:
-                result = pd.concat(
-                    results,
-                    ignore_index=True,
                 )
 
-                st.session_state.calibration_result = (
-                    result
-                )
+                frames.append(block)
 
-                st.session_state.calibration_settings = {
-                    "market": market,
-                    "model": selected_column,
-                    "actual": actual_column,
-                    "bins": bins,
-                }
+            prior.append(block)
 
-        result = st.session_state.get(
-            "calibration_result",
-            pd.DataFrame(),
+        if frames:
+            result = pd.concat(
+                frames,
+                ignore_index=True,
+            )
+
+            st.session_state.calibration_result = result
+
+            st.session_state.calibration_market = market
+
+            st.session_state.calibration_model = model
+
+    if "calibration_result" in st.session_state:
+        result = st.session_state.calibration_result
+
+        selected_market = (
+            st.session_state.calibration_market
         )
 
-        if not result.empty:
+        selected_model = (
+            st.session_state.calibration_model
+        )
 
-            settings = st.session_state[
-                "calibration_settings"
-            ]
+        column = probability_column(
+            selected_market,
+            selected_model,
+        )
 
-            actual = result[
-                settings["actual"]
-            ]
+        target = actual_column(
+            selected_market
+        )
 
-            raw_brier = brier_score(
-                actual,
-                result["Raw"],
-            )
+        raw = model_metrics(
+            result[target],
+            result[column],
+        )
 
-            calibrated_brier = brier_score(
-                actual,
-                result["Calibrated"],
-            )
+        calibrated = model_metrics(
+            result[target],
+            result["Calibrated"],
+        )
 
-            raw_log = log_loss(
-                actual,
-                result["Raw"],
-            )
+        st.caption(
+            f"{selected_market} — {selected_model}"
+        )
 
-            calibrated_log = log_loss(
-                actual,
-                result["Calibrated"],
-            )
+        a, b, c = st.columns(3)
 
-            st.caption(
-                f"Displayed model: "
-                f"{clean_model_name(settings['model'])}"
-                f" | {settings['market']}"
-            )
+        a.metric(
+            "Raw Brier",
+            f"{raw['Brier Score']:.5f}",
+        )
 
-            c1, c2, c3 = st.columns(3)
+        b.metric(
+            "Calibrated Brier",
+            f"{calibrated['Brier Score']:.5f}",
+        )
 
-            c1.metric(
-                "Raw Brier",
-                f"{raw_brier:.5f}",
-            )
+        c.metric(
+            "Observations",
+            calibrated["Observations"],
+        )
 
-            c2.metric(
-                "Calibrated Brier",
-                f"{calibrated_brier:.5f}",
-            )
+        a, b = st.columns(2)
 
-            c3.metric(
-                "Test Observations",
-                len(result),
-            )
+        a.metric(
+            "Raw Log Loss",
+            f"{raw['Log Loss']:.5f}",
+        )
 
-            c1, c2 = st.columns(2)
+        b.metric(
+            "Calibrated Log Loss",
+            f"{calibrated['Log Loss']:.5f}",
+        )
 
-            c1.metric(
-                "Raw Log Loss",
-                f"{raw_log:.5f}",
-            )
+        reliability = reliability_table(
+            result,
+            "Calibrated",
+            target,
+            bins,
+        )
 
-            c2.metric(
-                "Calibrated Log Loss",
-                f"{calibrated_log:.5f}",
-            )
+        st.subheader(
+            "Calibrated Probability Reliability"
+        )
 
-            if (
-                calibrated_brier < raw_brier
-                and calibrated_log < raw_log
-            ):
-                st.success(
-                    "Calibration improved both "
-                    "historical evaluation metrics."
-                )
+        display_table(
+            reliability.round(3)
+        )
 
-            else:
-                st.warning(
-                    "Calibration did not improve "
-                    "both evaluation metrics."
-                )
-
-            if settings["market"] == "First TD":
-                st.warning(
-                    "Individual first-touchdown "
-                    "calibration does not preserve "
-                    "game-level probability totals. "
-                    "It is not applied automatically "
-                    "to live first-touchdown estimates."
-                )
-
-            reliability = reliability_table(
-                result,
-                "Calibrated",
-                settings["actual"],
-                settings["bins"],
-            )
-
-            st.subheader(
-                "Calibrated Probability Reliability"
-            )
-
-            show_table(
-                reliability.round(4),
-                "calibration_reliability.csv",
-            )
-
+        if not reliability.empty:
             st.line_chart(
                 reliability.set_index(
                     "Probability Band"
@@ -5490,555 +5406,616 @@ elif page == "Calibration Lab":
 # ============================================================
 
 elif page == "Position Model Analysis":
-
     st.title(
         "Position-Specific Model Analysis"
     )
 
-    data = st.session_state.backtest_data
+    data = st.session_state.backtest
 
     if data.empty:
         st.info(
             "Run Historical Backtesting first."
         )
 
-    else:
+        st.stop()
 
-        market = st.selectbox(
-            "Evaluation Market",
-            MARKETS,
+    market = st.selectbox(
+        "Market",
+        MARKETS,
+    )
+
+    rows = []
+
+    for position, group in data.groupby(
+        "Position"
+    ):
+        scores = model_leaderboard(
+            group,
+            market,
         )
 
-        data = data[
-            data[
-                "Earlier Training Observations"
-            ] >= 200
-        ]
-
-        tables = []
-
-        for position, group in data.groupby(
-            "Position"
-        ):
-            table = evaluate_models(
-                group,
-                market,
-            )
-
-            if not table.empty:
-                table.insert(
-                    0,
-                    "Position",
-                    position,
-                )
-
-                tables.append(table)
-
-        if tables:
-            result = pd.concat(
-                tables,
-                ignore_index=True,
-            )
-
-            best = result.sort_values(
-                "Brier Score"
-            ).groupby(
+        if not scores.empty:
+            scores.insert(
+                0,
                 "Position",
-                as_index=False,
-            ).head(1)
-
-            st.subheader(
-                "Best Model by Position"
+                position,
             )
 
-            show_table(best.round(5))
+            rows.append(scores)
 
-            st.subheader(
-                "All Position Model Results"
-            )
+    if rows:
+        result = pd.concat(
+            rows,
+            ignore_index=True,
+        )
 
-            show_table(
-                result.round(5),
-                "position_model_analysis.csv",
-            )
+        best = result.sort_values(
+            "Brier Score"
+        ).drop_duplicates(
+            "Position"
+        )
 
-            chart = result.pivot(
-                index="Position",
-                columns="Model",
-                values="Brier Score",
-            )
+        st.subheader(
+            "Best Historical Model by Position"
+        )
 
-            st.bar_chart(chart)
+        display_table(
+            best.round(5)
+        )
+
+        st.subheader(
+            "All Position Model Results"
+        )
+
+        display_table(
+            result.round(5)
+        )
 
 
 # ============================================================
-# INDEPENDENT HOLDOUT TEST
+# INDEPENDENT CHRONOLOGICAL HOLDOUT
 # ============================================================
 
 elif page == "Independent Holdout Test":
-
     st.title(
         "Independent Chronological Holdout Test"
     )
 
-    data = st.session_state.backtest_data
+    data = st.session_state.backtest
 
     if data.empty:
         st.info(
-            "Run a multi-season historical "
-            "backtest first."
+            "Run Historical Backtesting first."
         )
 
-    else:
+        st.stop()
 
-        seasons = sorted(
-            data["Season"].unique()
+    years = sorted(
+        data["Season"].unique()
+    )
+
+    if len(years) < 2:
+        st.warning(
+            "At least two seasons are required."
         )
 
-        if len(seasons) < 2:
-            st.warning(
-                "At least two seasons are required."
+        st.stop()
+
+    holdout = st.selectbox(
+        "Holdout Season",
+        years[1:],
+        index=len(years) - 2,
+    )
+
+    market = st.selectbox(
+        "Evaluation Market",
+        MARKETS,
+    )
+
+    train = data[
+        data["Season"] < holdout
+    ].copy()
+
+    test = data[
+        data["Season"] == holdout
+    ].copy()
+
+    eligible_models = [
+        model
+        for model in available_models(
+            train,
+            market,
+        )
+        if model != "Historical Position Baseline"
+        and train[
+            probability_column(
+                market,
+                model,
             )
+        ].notna().sum() >= 200
+    ]
 
-        else:
-            holdout_season = st.selectbox(
-                "Holdout Season",
-                seasons[1:],
-                index=len(seasons) - 2,
-            )
+    leaderboard = model_leaderboard(
+        train,
+        market,
+        eligible_models,
+    )
 
-            market = st.selectbox(
-                "Evaluation Market",
-                MARKETS,
-            )
+    if leaderboard.empty:
+        st.warning(
+            "Insufficient comparable training data."
+        )
 
-            training = data[
-                data["Season"] < holdout_season
-            ].copy()
+        st.stop()
 
-            testing = data[
-                data["Season"] == holdout_season
-            ].copy()
+    model = leaderboard.iloc[0]["Model"]
 
-            st.caption(
-                "Model selection is based exclusively "
-                "on seasons before the holdout season. "
-                "The holdout is chronological, but "
-                "cannot be considered untouched if "
-                "its results influenced earlier "
-                "model development."
-            )
+    column = probability_column(
+        market,
+        model,
+    )
 
-            if (
-                len(training) < 200
-                or testing.empty
-            ):
-                st.warning(
-                    "Insufficient training or "
-                    "holdout observations."
-                )
+    target = actual_column(market)
 
-            else:
+    test = test.dropna(
+        subset=[column, target]
+    )
 
-                training_results = evaluate_models(
-                    training,
-                    market,
-                )
+    if test.empty:
+        st.warning(
+            "Selected model has no holdout predictions."
+        )
 
-                selected = training_results.iloc[0][
-                    "Model"
-                ]
+        st.stop()
 
-                column = market_column(
-                    market,
-                    selected,
-                )
+    metrics = model_metrics(
+        test[target],
+        test[column],
+    )
 
-                actual_column = (
-                    actual_column_for_market(
-                        market
-                    )
-                )
+    historical_rate = train[
+        target
+    ].mean()
 
-                actual = testing[actual_column]
+    baseline = np.full(
+        len(test),
+        historical_rate,
+    )
 
-                c1, c2, c3 = st.columns(3)
+    baseline_metrics = model_metrics(
+        test[target],
+        baseline,
+    )
 
-                c1.metric(
-                    "Training Observations",
-                    len(training),
-                )
-
-                c2.metric(
-                    "Holdout Observations",
-                    len(testing),
-                )
-
-                c3.metric(
-                    "Training-Selected Model",
-                    selected,
-                )
-
-                c1, c2, c3 = st.columns(3)
-
-                c1.metric(
-                    "Holdout Brier",
-                    f"{brier_score(actual, testing[column]):.5f}",
-                )
-
-                c2.metric(
-                    "Holdout Log Loss",
-                    f"{log_loss(actual, testing[column]):.5f}",
-                )
-
-                c3.metric(
-                    "Positive Outcomes",
-                    int(actual.sum()),
-                )
-
-                st.subheader(
-                    "Training Model Leaderboard"
-                )
-
-                show_table(
-                    training_results.round(5)
-                )
-
-                st.subheader(
-                    "Holdout Model Results"
-                )
-
-                show_table(
-                    evaluate_models(
-                        testing,
-                        market,
-                    ).round(5),
-                    "holdout_results.csv",
-                )
-
-                if market != "First TD":
-
-                    calibration = fit_calibration(
-                        training,
-                        column,
-                        actual_column,
-                        10,
-                        True,
-                    )
-
-                    calibrated = apply_calibration(
-                        testing,
-                        column,
-                        calibration,
-                    )
-
-                    st.subheader(
-                        "Frozen Historical Calibration"
-                    )
-
-                    c1, c2 = st.columns(2)
-
-                    c1.metric(
-                        "Raw Holdout Brier",
-                        f"{brier_score(actual, testing[column]):.5f}",
-                    )
-
-                    c2.metric(
-                        "Calibrated Holdout Brier",
-                        f"{brier_score(actual, calibrated):.5f}",
-                    )
-
-
-# ============================================================
-# HISTORICAL ODDS RESEARCH
-# ============================================================
-
-elif page == "Historical Odds Research":
-
-    st.title(
-        "Historical Sportsbook Odds Research"
+    skill = (
+        1
+        - metrics["Brier Score"]
+        / baseline_metrics["Brier Score"]
+        if baseline_metrics["Brier Score"] > 0
+        else np.nan
     )
 
     st.caption(
-        "Import your own timestamped historical "
-        "sportsbook prices. No paid odds API is "
-        "required. This application does not "
-        "supply a historical sportsbook odds feed."
+        "Model selection uses earlier seasons only. "
+        "Weekly adaptive predictions may update "
+        "using earlier holdout weeks. Previously "
+        "examined seasons are not genuinely untouched "
+        "research holdouts."
+    )
+
+    a, b, c = st.columns(3)
+
+    a.metric(
+        "Training Observations",
+        len(train),
+    )
+
+    b.metric(
+        "Holdout Observations",
+        len(test),
+    )
+
+    c.metric(
+        "Training-Selected Model",
+        model,
+    )
+
+    a, b, c = st.columns(3)
+
+    a.metric(
+        "Holdout Brier",
+        f"{metrics['Brier Score']:.5f}",
+    )
+
+    b.metric(
+        "Holdout Log Loss",
+        f"{metrics['Log Loss']:.5f}",
+    )
+
+    c.metric(
+        "Positive Outcomes",
+        metrics["Positive Outcomes"],
+    )
+
+    a, b, c = st.columns(3)
+
+    a.metric(
+        "Historical Baseline Brier",
+        f"{baseline_metrics['Brier Score']:.5f}",
+    )
+
+    b.metric(
+        "Brier Skill Score",
+        f"{skill*100:.2f}%",
+    )
+
+    c.metric(
+        "Holdout Bias",
+        f"{metrics['Bias (pp)']:.2f} pp",
+    )
+
+    if metrics["Positive Outcomes"] < 50:
+        st.warning(
+            "This market has few positive outcomes. "
+            "Performance estimates are highly uncertain."
+        )
+
+    st.subheader(
+        "Training Model Leaderboard"
+    )
+
+    display_table(
+        leaderboard.round(5)
+    )
+
+    st.subheader(
+        "Holdout Reliability"
+    )
+
+    display_table(
+        reliability_table(
+            test,
+            column,
+            target,
+        ).round(3)
+    )
+
+    st.subheader(
+        "Frozen Prior-Season Calibration Test"
+    )
+
+    calibrated = calibrate_probabilities(
+        train,
+        test,
+        market,
+        model,
+    )
+
+    calibrated_metrics = model_metrics(
+        test[target],
+        calibrated,
+    )
+
+    display_table(
+        pd.DataFrame([
+            {
+                "Method": "Original",
+                **metrics,
+            },
+            {
+                "Method": "Prior-Season Calibration",
+                **calibrated_metrics,
+            },
+            {
+                "Method": "Constant Historical Baseline",
+                **baseline_metrics,
+            },
+        ]).round(5)
+    )
+
+
+# ============================================================
+# HISTORICAL SPORTSBOOK ODDS
+# ============================================================
+
+elif page == "Historical Odds Research":
+    st.title("Historical Odds Research")
+
+    st.caption(
+        "Import actual historical sportsbook prices. "
+        "This platform does not invent historical odds."
     )
 
     template = pd.DataFrame(
         columns=[
             "Season",
             "Week",
-            "Player",
-            "Team",
+            "player_id",
             "Market",
             "Sportsbook Odds",
+            "Closing Odds",
             "Odds Timestamp",
         ]
     )
 
     st.download_button(
-        "Download Historical Odds CSV Template",
-        template.to_csv(index=False),
+        "Download CSV Template",
+        template.to_csv(
+            index=False
+        ).encode(),
         "historical_odds_template.csv",
         "text/csv",
     )
 
-    upload = st.file_uploader(
-        "Import Historical Odds",
+    uploaded = st.file_uploader(
+        "Upload Historical Odds CSV",
         type=["csv"],
     )
 
-    data = st.session_state.backtest_data
+    if uploaded is not None:
+        try:
+            odds = pd.read_csv(uploaded)
 
-    if upload is not None:
+            required = {
+                "Season",
+                "Week",
+                "player_id",
+                "Market",
+                "Sportsbook Odds",
+            }
 
-        if data.empty:
-            st.warning(
-                "Run Historical Backtesting first."
+            missing = required - set(
+                odds.columns
             )
 
-        else:
-            odds = pd.read_csv(upload)
-
-            required = set(template.columns)
-
-            if not required.issubset(
-                odds.columns
-            ):
+            if missing:
                 st.error(
-                    "Missing required columns: "
-                    + ", ".join(
-                        sorted(
-                            required - set(
-                                odds.columns
-                            )
-                        )
-                    )
+                    "Missing columns: "
+                    + ", ".join(sorted(missing))
                 )
 
             else:
-                odds["Season"] = pd.to_numeric(
-                    odds["Season"],
-                    errors="coerce",
-                )
+                st.session_state.historical_odds = odds
 
-                odds["Week"] = pd.to_numeric(
-                    odds["Week"],
-                    errors="coerce",
-                )
+        except Exception as exc:
+            st.error(str(exc))
 
-                odds["Team"] = odds[
-                    "Team"
-                ].map(normalize_team)
+    odds = st.session_state.historical_odds
 
-                odds["Player Key"] = odds[
-                    "Player"
-                ].map(normalized_name)
+    data = st.session_state.backtest
 
-                odds["Odds Timestamp"] = (
-                    pd.to_datetime(
-                        odds["Odds Timestamp"],
-                        utc=True,
-                        errors="coerce",
-                    )
-                )
+    if odds.empty:
+        st.info(
+            "Upload historical odds to continue."
+        )
 
-                odds["Implied Probability"] = odds[
-                    "Sportsbook Odds"
-                ].map(implied_probability)
+    elif data.empty:
+        st.info(
+            "Run Historical Backtesting first."
+        )
 
-                odds = odds.dropna(
-                    subset=[
-                        "Season",
-                        "Week",
-                        "Odds Timestamp",
-                        "Implied Probability",
-                    ]
-                )
+    else:
+        market = st.selectbox(
+            "Market",
+            MARKETS,
+        )
 
-                market = st.selectbox(
-                    "Market",
-                    MARKETS,
-                )
+        model = st.selectbox(
+            "Model",
+            available_models(
+                data,
+                market,
+            ),
+        )
 
-                available_models = [
-                    clean_model_name(column)
-                    for column
-                    in market_probability_columns(
-                        market
-                    )
+        selected_odds = odds[
+            odds["Market"] == market
+        ].copy()
+
+        selected_odds["Season"] = pd.to_numeric(
+            selected_odds["Season"],
+            errors="coerce",
+        )
+
+        selected_odds["Week"] = pd.to_numeric(
+            selected_odds["Week"],
+            errors="coerce",
+        )
+
+        selected_odds["Implied Probability"] = (
+            selected_odds["Sportsbook Odds"]
+            .map(implied_probability)
+        )
+
+        selected_odds = selected_odds.dropna(
+            subset=[
+                "Season",
+                "Week",
+                "Implied Probability",
+            ]
+        )
+
+        column = probability_column(
+            market,
+            model,
+        )
+
+        target = actual_column(market)
+
+        merged = selected_odds.merge(
+            data[
+                [
+                    "Season",
+                    "Week",
+                    "player_id",
+                    "Player",
+                    "game_id",
+                    "Actual Participation",
+                    column,
+                    target,
                 ]
+            ],
+            on=[
+                "Season",
+                "Week",
+                "player_id",
+            ],
+            how="inner",
+        )
 
-                model = st.selectbox(
-                    "Model",
-                    available_models,
-                )
+        merged = merged.dropna(
+            subset=[column]
+        )
 
-                column = market_column(
-                    market,
-                    model,
-                )
+        if "Odds Timestamp" in merged.columns:
+            merged["Odds Timestamp"] = pd.to_datetime(
+                merged["Odds Timestamp"],
+                utc=True,
+                errors="coerce",
+            )
 
-                actual_column = (
-                    actual_column_for_market(
-                        market
-                    )
-                )
+            schedule_frames = []
 
-                historical = data.copy()
-
-                historical["Player Key"] = (
-                    historical["Player"].map(
-                        normalized_name
-                    )
-                )
-
-                historical = historical[
-                    [
-                        "Season",
-                        "Week",
-                        "Player Key",
-                        "Team",
-                        "Game ID",
-                        column,
-                        actual_column,
-                    ]
-                ].drop_duplicates(
-                    [
-                        "Season",
-                        "Week",
-                        "Player Key",
-                        "Team",
-                    ]
-                )
-
-                matched = odds[
-                    odds["Market"] == market
-                ].merge(
-                    historical,
-                    on=[
-                        "Season",
-                        "Week",
-                        "Player Key",
-                        "Team",
-                    ],
-                    how="inner",
-                )
-
-                kickoff_map = {}
-
-                for test_season in matched[
-                    "Season"
-                ].unique():
-
-                    games = load_schedule(
-                        int(test_season)
-                    )
-
-                    for _, game in games.iterrows():
-                        kickoff_map[
-                            game["game_id"]
-                        ] = kickoff_timestamp(game)
-
-                matched["Kickoff"] = matched[
-                    "Game ID"
-                ].map(kickoff_map)
-
-                matched = matched[
-                    matched["Kickoff"].notna()
-                    & (
-                        matched["Odds Timestamp"]
-                        < matched["Kickoff"]
-                    )
-                ].copy()
-
-                matched = matched.sort_values(
-                    "Odds Timestamp"
-                ).drop_duplicates(
-                    [
-                        "Season",
-                        "Week",
-                        "Player Key",
-                        "Team",
-                        "Market",
-                    ],
-                    keep="last",
-                )
-
-                if matched.empty:
-                    st.warning(
-                        "No valid pregame odds "
-                        "matched historical predictions."
-                    )
-
-                else:
-                    matched["Probability"] = (
-                        matched[column]
-                    )
-
-                    matched["Edge (pp)"] = (
-                        matched["Probability"]
-                        - matched[
-                            "Implied Probability"
+            for yr in merged["Season"].unique():
+                schedule_frames.append(
+                    load_schedule(int(yr))[
+                        [
+                            "game_id",
+                            "Kickoff UTC",
                         ]
-                    ) * 100
-
-                    matched["Estimated EV %"] = [
-                        100 * expected_value(
-                            p,
-                            price,
-                        )
-                        for p, price in zip(
-                            matched["Probability"],
-                            matched["Sportsbook Odds"],
-                        )
                     ]
+                )
 
-                    matched["Decimal Odds"] = (
-                        matched["Sportsbook Odds"]
-                        .map(decimal_odds)
-                    )
+            if schedule_frames:
+                kickoff_data = pd.concat(
+                    schedule_frames,
+                    ignore_index=True,
+                ).drop_duplicates("game_id")
 
-                    matched["Hypothetical Net Units"] = (
-                        np.where(
-                            matched[actual_column] == 1,
-                            matched["Decimal Odds"] - 1,
-                            -1,
-                        )
-                    )
+                merged = merged.merge(
+                    kickoff_data,
+                    on="game_id",
+                    how="left",
+                )
 
-                    c1, c2, c3 = st.columns(3)
+                merged["Pregame Odds Verified"] = (
+                    merged["Odds Timestamp"]
+                    < merged["Kickoff UTC"]
+                )
 
-                    c1.metric(
-                        "Matched Observations",
-                        len(matched),
-                    )
+        else:
+            merged["Pregame Odds Verified"] = False
 
-                    c2.metric(
-                        "Model Brier",
-                        f'{brier_score(matched[actual_column], matched["Probability"]):.5f}',
-                    )
+        verified_only = st.checkbox(
+            "Require Verified Pregame Odds",
+            value=True,
+        )
 
-                    c3.metric(
-                        "Market Implied Brier",
-                        f'{brier_score(matched[actual_column], matched["Implied Probability"]):.5f}',
-                    )
+        if verified_only:
+            merged = merged[
+                merged["Pregame Odds Verified"]
+            ]
 
-                    st.caption(
-                        "Imported odds timestamps "
-                        "are user-supplied and not "
-                        "independently verified. "
-                        "Historical model selection, "
-                        "market margin and void rules "
-                        "can affect results."
-                    )
+        merged = merged[
+            merged["Actual Participation"]
+        ].copy()
 
-                    show_table(
-                        matched.round(5),
-                        "historical_odds_results.csv",
-                    )
+        if merged.empty:
+            st.warning(
+                "No matching eligible historical prices."
+            )
+
+            st.stop()
+
+        merged["Probability"] = merged[column]
+
+        merged["Edge (pp)"] = (
+            merged["Probability"]
+            - merged["Implied Probability"]
+        ) * 100
+
+        merged["Estimated EV %"] = [
+            expected_value(p, odds) * 100
+            for p, odds in zip(
+                merged["Probability"],
+                merged["Sportsbook Odds"],
+            )
+        ]
+
+        threshold = st.slider(
+            "Research Edge Threshold (pp)",
+            0.0,
+            25.0,
+            5.0,
+            0.5,
+        )
+
+        sample = merged[
+            merged["Edge (pp)"] >= threshold
+        ].copy()
+
+        if "Odds Timestamp" in sample.columns:
+            sample = sample.sort_values(
+                "Odds Timestamp"
+            )
+
+        sample = sample.drop_duplicates(
+            [
+                "Season",
+                "Week",
+                "player_id",
+                "Market",
+            ],
+            keep="first",
+        )
+
+        sample["Hypothetical Return"] = [
+            decimal_odds(odds) - 1
+            if actual == 1
+            else -1
+            for odds, actual in zip(
+                sample["Sportsbook Odds"],
+                sample[target],
+            )
+        ]
+
+        a, b, c = st.columns(3)
+
+        a.metric(
+            "Matched Observations",
+            len(merged),
+        )
+
+        b.metric(
+            "Filtered Observations",
+            len(sample),
+        )
+
+        c.metric(
+            "Hypothetical Flat-Stake ROI",
+            (
+                f"{sample['Hypothetical Return'].mean()*100:.2f}%"
+                if len(sample)
+                else "N/A"
+            ),
+        )
+
+        st.warning(
+            "Historical threshold research is exploratory. "
+            "Changing models or thresholds after viewing "
+            "results can create selection bias. "
+            "Sportsbook-specific settlement rules "
+            "are not reproduced."
+        )
+
+        display_table(
+            sample.round(4)
+        )
+
+        download_csv(
+            sample,
+            "historical_odds_results.csv",
+        )
 
 
 # ============================================================
@@ -6046,184 +6023,72 @@ elif page == "Historical Odds Research":
 # ============================================================
 
 elif page == "Injury Impact":
+    st.title("Injury Impact and Redistribution")
 
-    st.title(
-        "Injury and Opportunity Redistribution"
-    )
-
-    frame, week, model = prediction_page_data(
-        "Anytime TD",
-        "injury",
+    df, week, market, model = (
+        prediction_controls(
+            default_market="Anytime TD",
+            show_market=False,
+            key="injury",
+        )
     )
 
     team = st.selectbox(
         "Team",
-        sorted(frame["Team"].unique()),
+        sorted(df["Team"].unique()),
     )
 
-    team_frame = frame[
-        frame["Team"] == team
+    selected = df[
+        df["Team"] == team
     ].copy()
 
-    unavailable = st.selectbox(
-        "Unavailable or Limited Player",
-        team_frame["Player"].tolist(),
+    unavailable = st.multiselect(
+        "Players Assumed Unavailable",
+        selected["player_id"].tolist(),
+        format_func=lambda pid: (
+            selected.loc[
+                selected["player_id"] == pid,
+                "Player",
+            ].iloc[0]
+        ),
     )
 
-    reduction = st.slider(
-        "Estimated Workload Reduction %",
+    redistribution = st.slider(
+        "Redistributed Touchdown Intensity (%)",
         0,
         100,
-        100,
-    )
+        75,
+    ) / 100
 
-    source = team_frame[
-        team_frame["Player"] == unavailable
-    ].iloc[0]
-
-    remaining = team_frame[
-        team_frame["Player"] != unavailable
-    ].copy()
-
-    recipients = st.multiselect(
-        "Potential Opportunity Recipients",
-        remaining["Player"].tolist(),
-    )
-
-    removed_carries = (
-        source["Recent Carries/Game"]
-        * reduction / 100
-    )
-
-    removed_targets = (
-        source["Recent Targets/Game"]
-        * reduction / 100
-    )
-
-    c1, c2 = st.columns(2)
-
-    c1.metric(
-        "Potential Carries Redistributed",
-        f"{removed_carries:.2f}",
-    )
-
-    c2.metric(
-        "Potential Targets Redistributed",
-        f"{removed_targets:.2f}",
+    result = redistribute_injury(
+        selected,
+        unavailable,
+        redistribution,
     )
 
     st.caption(
-        "Scenario assumptions are manual. "
-        "Redistribution is not an official injury "
-        "report or a validated causal estimate."
+        "This is a manual scenario analysis. "
+        "It redistributes estimated touchdown "
+        "intensity, not verified coaching decisions "
+        "or actual replacement-player workload."
     )
 
-    allocation = []
-
-    for index, player in enumerate(recipients):
-
-        row = remaining[
-            remaining["Player"] == player
-        ].iloc[0]
-
-        c1, c2 = st.columns(2)
-
-        carry_share = c1.slider(
-            f"{player}: Carry Allocation %",
-            0,
-            100,
-            0,
-            key=f"injury_carry_{index}",
-        )
-
-        target_share = c2.slider(
-            f"{player}: Target Allocation %",
-            0,
-            100,
-            0,
-            key=f"injury_target_{index}",
-        )
-
-        allocation.append(
-            (
-                row,
-                carry_share,
-                target_share,
-            )
-        )
-
-    if (
-        sum(item[1] for item in allocation) > 100
-        or sum(item[2] for item in allocation) > 100
-    ):
-        st.error(
-            "Total allocation cannot exceed 100% "
-            "for either carries or targets."
-        )
-
-    else:
-        records = []
-
-        for row, carry_share, target_share in allocation:
-
-            added_carries = (
-                removed_carries
-                * carry_share / 100
-            )
-
-            added_targets = (
-                removed_targets
-                * target_share / 100
-            )
-
-            base_usage = max(
-                1.0,
-                row["Recent Opportunities/Game"],
-            )
-
-            multiplier = (
-                1
-                + (
-                    added_carries
-                    + added_targets
-                ) / base_usage
-            )
-
-            original = row["Probability"]
-
-            adjusted = (
-                1 - math.exp(
-                    math.log(
-                        1 - clamp(original)
-                    ) * multiplier
-                )
-            )
-
-            records.append({
-                "Player": row["Player"],
-                "Original Probability %": (
-                    original * 100
-                ),
-                "Added Carries": added_carries,
-                "Added Targets": added_targets,
-                "Adjusted Probability %": (
-                    adjusted * 100
-                ),
-                "Probability Change (pp)": (
-                    (adjusted - original) * 100
-                ),
-                "Adjusted Fair Odds": fair_odds(
-                    adjusted
-                ),
-            })
-
-        if records:
-            show_table(
-                pd.DataFrame(
-                    records
-                ).round(3),
-                "injury_redistribution.csv",
-            )
+    display_table(
+        result[
+            [
+                "Player",
+                "Position",
+                "Original ATD %",
+                "Adjusted ATD %",
+                "Change (pp)",
+                "Expected TDs",
+                "Adjusted Expected TDs",
+            ]
+        ].sort_values(
+            "Adjusted ATD %",
+            ascending=False,
+        ).round(2)
+    )
 
 
 # ============================================================
@@ -6231,244 +6096,74 @@ elif page == "Injury Impact":
 # ============================================================
 
 elif page == "Roster Intelligence":
-
     st.title("Roster Intelligence")
 
-    week = st.number_input(
-        "Target Week",
-        min_value=1,
-        max_value=18,
-        value=next_week,
+    rosters = load_rosters(season)
+
+    if rosters.empty:
+        st.warning(
+            "Weekly roster data is unavailable. "
+            "The prediction engine will use historical "
+            "participation with unknown roster statuses."
+        )
+
+        st.stop()
+
+    week = st.selectbox(
+        "Roster Week",
+        sorted(
+            rosters["week"].dropna().unique()
+        ),
+        index=len(
+            rosters["week"].dropna().unique()
+        ) - 1,
     )
 
-    snapshot = roster_snapshot(
-        rosters,
-        week,
-        historical=True,
+    result = rosters[
+        rosters["week"] == week
+    ].copy()
+
+    if "team" in result.columns:
+        team = st.selectbox(
+            "Team",
+            ["All Teams"]
+            + sorted(
+                result["team"].dropna().unique()
+            ),
+        )
+
+        if team != "All Teams":
+            result = result[
+                result["team"] == team
+            ]
+
+    result["Known Unavailable"] = (
+        result["status"].map(is_unavailable)
     )
 
-    prior = players[
-        players["week"] < week
+    columns = [
+        "full_name",
+        "player_name",
+        "team",
+        "position",
+        "depth_chart_position",
+        "status",
+        "Known Unavailable",
+        "week",
     ]
 
-    frame = summarize_players(prior)
-
-    if not frame.empty:
-
-        frame["Roster Status"] = frame[
-            "player_id"
-        ].map(
-            lambda player_id: roster_status(
-                snapshot,
-                player_id,
-            )
-        )
-
-        frame["Roster Team"] = frame[
-            "player_id"
-        ].map(
-            lambda player_id: snapshot.get(
-                player_id,
-                {},
-            ).get("team", "UNKNOWN")
-        )
-
-        frame["Known Unavailable"] = frame[
-            "Roster Status"
-        ].map(is_unavailable)
-
-        frame["Recently Observed"] = (
-            frame["Last_Week"] >= week - 2
-        )
-
-        c1, c2, c3 = st.columns(3)
-
-        c1.metric(
-            "Players",
-            len(frame),
-        )
-
-        c2.metric(
-            "Known Unavailable",
-            int(
-                frame[
-                    "Known Unavailable"
-                ].sum()
-            ),
-        )
-
-        c3.metric(
-            "Unknown Status",
-            int(
-                (
-                    frame["Roster Status"]
-                    == "UNKNOWN"
-                ).sum()
-            ),
-        )
-
-        teams = st.multiselect(
-            "Teams",
-            sorted(frame["Team"].unique()),
-        )
-
-        if teams:
-            frame = frame[
-                frame["Team"].isin(teams)
+    display_table(
+        result[
+            [
+                c for c in columns
+                if c in result.columns
             ]
-
-        status_filter = st.multiselect(
-            "Roster Status",
-            sorted(
-                frame[
-                    "Roster Status"
-                ].unique()
-            ),
-        )
-
-        if status_filter:
-            frame = frame[
-                frame["Roster Status"].isin(
-                    status_filter
-                )
-            ]
-
-        show_table(
-            frame[
-                [
-                    "Player",
-                    "Team",
-                    "Roster Team",
-                    "Position",
-                    "Games",
-                    "Last_Week",
-                    "Roster Status",
-                    "Known Unavailable",
-                    "Recently Observed",
-                ]
-            ],
-            "roster_intelligence.csv",
-        )
+        ]
+    )
 
     st.caption(
-        "Roster status reflects available "
-        "historical snapshots, not live official "
-        "injury reports or final active lists."
-    )
-
-
-# ============================================================
-# WEEKLY RESEARCH REPORT
-# ============================================================
-
-elif page == "Weekly Research Report":
-
-    st.title("Weekly Research Report")
-
-    frame, week, model = prediction_page_data(
-        "Anytime TD",
-        "weekly_report",
-    )
-
-    report_sections = []
-
-    st.subheader(
-        f"Week {week} Anytime Touchdown Research"
-    )
-
-    top = frame.head(20)
-
-    prediction_table(
-        top,
-        "weekly_report_atd",
-    )
-
-    report_sections.append(
-        top.assign(
-            Market="Anytime TD",
-            Research_Model=model,
-        )
-    )
-
-    for market in [
-        "First TD",
-        "2+ TD",
-        "3+ TD",
-    ]:
-
-        selected = choose_market_model(
-            season,
-            week,
-            market,
-        )
-
-        working = frame.drop(
-            columns=["Rank"],
-            errors="ignore",
-        )
-
-        market_frame = select_market_probability(
-            working,
-            market,
-            selected,
-            season,
-            week,
-            False,
-        )
-
-        st.subheader(
-            f"{market} Research"
-        )
-
-        st.caption(
-            f"Model: {selected}"
-        )
-
-        top = market_frame.head(15)
-
-        prediction_table(
-            top,
-            f"report_{market}",
-        )
-
-        report_sections.append(
-            top.assign(
-                Market=market,
-                Research_Model=selected,
-            )
-        )
-
-    st.subheader(
-        "Largest Workload Increases"
-    )
-
-    trends = frame.sort_values(
-        "Workload Change %",
-        ascending=False,
-    ).head(15)
-
-    show_table(
-        trends[
-            [
-                "Player",
-                "Team",
-                "Position",
-                "Recent Opportunities/Game",
-                "Workload Change %",
-                "Probability %",
-            ]
-        ].round(3)
-    )
-
-    combined = pd.concat(
-        report_sections,
-        ignore_index=True,
-    )
-
-    export_csv(
-        combined,
-        f"weekly_research_{season}_week_{week}.csv",
-        key="weekly_report_complete",
+        "Weekly roster records are not live injury "
+        "reports or official game-day inactive lists."
     )
 
 
@@ -6477,296 +6172,288 @@ elif page == "Weekly Research Report":
 # ============================================================
 
 elif page == "Performance Tracker":
-
     st.title("Performance Tracker")
 
     st.caption(
-        "Session-based prediction storage with CSV "
-        "backups. Predictions are not permanently "
-        "stored in the cloud by default."
+        "Record predictions before kickoff using the "
+        "prediction engine or odds comparison page. "
+        "Session storage is temporary; export backups."
     )
 
-    upload = st.file_uploader(
-        "Import Saved Predictions",
+    backup = st.file_uploader(
+        "Restore Prediction Backup",
         type=["csv"],
     )
 
-    if upload is not None:
-
+    if backup is not None:
         if st.button(
             "Import Prediction Backup"
         ):
-            imported = pd.read_csv(upload)
+            try:
+                imported = pd.read_csv(backup)
 
-            required = {
-                "Season",
-                "Week",
-                "Player",
-                "Team",
-                "Market",
-                "Probability",
-                "Outcome",
-            }
-
-            if not required.issubset(
-                imported.columns
-            ):
-                st.error(
-                    "The CSV does not contain "
-                    "the required tracker columns."
-                )
-
-            else:
-                for column in TRACKER_COLUMNS:
-                    if column not in imported.columns:
-                        imported[column] = None
-
-                imported["Pregame Verified"] = False
-
-                for index, row in imported.iterrows():
-                    if pd.isna(
-                        row["Prediction ID"]
-                    ):
-                        imported.at[
-                            index,
-                            "Prediction ID",
-                        ] = hashlib.sha256(
-                            (
-                                str(row.to_dict())
-                                + str(index)
-                            ).encode()
-                        ).hexdigest()[:20]
-
-                combined = pd.concat(
-                    [
-                        tracker_frame(),
-                        imported[TRACKER_COLUMNS],
-                    ],
-                    ignore_index=True,
-                ).drop_duplicates(
+                required = {
                     "Prediction ID",
-                    keep="last",
-                )
-
-                update_tracker(combined)
-
-                st.success(
-                    "Prediction backup imported."
-                )
-
-    st.subheader("Record a Prediction")
-
-    with st.form("record_prediction"):
-
-        c1, c2, c3 = st.columns(3)
-
-        selected_player = c1.selectbox(
-            "Player",
-            metadata["Player"].sort_values().tolist(),
-        )
-
-        player_row = metadata[
-            metadata["Player"] == selected_player
-        ].iloc[0]
-
-        week = c2.number_input(
-            "Week",
-            min_value=1,
-            max_value=18,
-            value=next_week,
-        )
-
-        market = c3.selectbox(
-            "Market",
-            MARKETS,
-        )
-
-        team = c1.text_input(
-            "Team",
-            value=player_row["Team"],
-        )
-
-        model = c2.selectbox(
-            "Model",
-            MODELS + [
-                "Weighted Consensus Hybrid",
-                "Adaptive Calibrated Hybrid",
-                "Manual Estimate",
-            ],
-        )
-
-        probability = c3.number_input(
-            "Probability (%)",
-            min_value=0.01,
-            max_value=99.99,
-            value=30.0,
-        ) / 100
-
-        odds = c3.number_input(
-            "Sportsbook Odds",
-            value=200,
-            step=5,
-        )
-
-        submitted = st.form_submit_button(
-            "Save Prediction"
-        )
-
-        if submitted:
-
-            team = normalize_team(team)
-
-            game = schedule[
-                (schedule["week"] == week)
-                & (
-                    (schedule["home_team"] == team)
-                    | (schedule["away_team"] == team)
-                )
-            ]
-
-            if game.empty:
-                st.error(
-                    "No scheduled game was found "
-                    "for that team and week."
-                )
-
-            elif pd.isna(
-                implied_probability(odds)
-            ):
-                st.error(
-                    "Enter valid American odds."
-                )
-
-            else:
-                save_prediction(
-                    season,
-                    int(week),
-                    player_row["player_id"],
-                    selected_player,
-                    team,
-                    game.iloc[0]["game_id"],
-                    market,
-                    model,
-                    probability,
-                    odds,
-                )
-
-                st.success(
-                    "Prediction saved."
-                )
-
-    frame = tracker_frame()
-
-    if not frame.empty:
-
-        if st.button(
-            "Automatically Grade Completed Games",
-            type="primary",
-        ):
-            count = grade_predictions()
-
-            st.success(
-                f"Graded {count} pending predictions."
-            )
-
-            frame = tracker_frame()
-
-        edited = st.data_editor(
-            frame,
-            hide_index=True,
-            use_container_width=True,
-            num_rows="dynamic",
-            disabled=[
-                "Prediction ID",
-                "Recorded At",
-                "Pregame Verified",
-            ],
-            column_config={
-                "Outcome": st.column_config.SelectboxColumn(
-                    "Outcome",
-                    options=[
-                        "Pending",
-                        "Scored",
-                        "No TD",
-                        "Void",
-                    ],
-                ),
-                "Probability": st.column_config.NumberColumn(
+                    "Season",
+                    "Week",
+                    "player_id",
+                    "game_id",
+                    "Player",
+                    "Market",
+                    "Model",
                     "Probability",
-                    min_value=0.0,
-                    max_value=1.0,
-                    format="%.4f",
-                ),
-                "Sportsbook Odds": st.column_config.NumberColumn(
-                    "Sportsbook Odds",
-                ),
-                "Closing Odds": st.column_config.NumberColumn(
-                    "Closing Odds",
-                ),
-            },
-            key="tracker_editor",
+                    "Outcome",
+                }
+
+                missing = required - set(
+                    imported.columns
+                )
+
+                if missing:
+                    st.error(
+                        "Missing backup columns: "
+                        + ", ".join(sorted(missing))
+                    )
+
+                else:
+                    imported["Probability"] = (
+                        pd.to_numeric(
+                            imported["Probability"],
+                            errors="coerce",
+                        )
+                    )
+
+                    imported = imported[
+                        imported["Probability"].between(
+                            0,
+                            1,
+                        )
+                    ]
+
+                    records = imported.to_dict(
+                        "records"
+                    )
+
+                    added = save_predictions(
+                        records
+                    )
+
+                    st.success(
+                        f"Imported {added} records."
+                    )
+
+            except Exception as exc:
+                st.error(str(exc))
+
+    if st.button(
+        "Automatically Grade Completed Games",
+        type="primary",
+    ):
+        graded = grade_predictions(
+            st.session_state.predictions
         )
 
-        if st.button(
-            "Save Tracker Changes"
-        ):
-            edited["Pregame Verified"] = False
+        st.success(
+            f"Graded {graded} pending predictions."
+        )
 
-            update_tracker(edited)
+    if not st.session_state.predictions:
+        st.info(
+            "No recorded predictions yet."
+        )
 
-            st.success(
-                "Tracker changes saved. Edited "
-                "records are no longer classified "
-                "as verified pregame predictions."
+        st.stop()
+
+    tracker = pd.DataFrame(
+        st.session_state.predictions
+    )
+
+    editable = st.data_editor(
+        tracker,
+        disabled=[
+            "Prediction ID",
+            "Season",
+            "Week",
+            "game_id",
+            "player_id",
+            "Player",
+            "Team",
+            "Model",
+            "Market",
+            "Probability",
+            "Recorded At",
+            "Kickoff UTC",
+            "Pregame Verified",
+            "Version",
+        ],
+        column_config={
+            "Outcome": st.column_config.SelectboxColumn(
+                options=[
+                    "Pending",
+                    "Scored",
+                    "Did Not Score",
+                    "Void",
+                    "Review Participation",
+                    "Review Scorer",
+                ]
             )
+        },
+        hide_index=True,
+        use_container_width=True,
+    )
 
-            frame = tracker_frame()
+    if st.button(
+        "Save Tracker Changes"
+    ):
+        st.session_state.predictions = (
+            editable.to_dict("records")
+        )
 
-        pregame_only = st.checkbox(
-            "Show Only Verified Pregame Predictions",
+        st.rerun()
+
+    verified = tracker[
+        "Pregame Verified"
+    ].astype(str).str.lower().isin(
+        ["true", "1"]
+    ) if "Pregame Verified" in tracker.columns else (
+        pd.Series(
             False,
+            index=tracker.index,
         )
+    )
 
-        evaluation = frame.copy()
+    verified_only = st.checkbox(
+        "Evaluate Verified Pregame Predictions Only",
+        value=True,
+    )
 
-        if pregame_only:
-            evaluation = evaluation[
-                evaluation[
-                    "Pregame Verified"
-                ].astype(str).str.lower()
-                == "true"
+    evaluation = (
+        tracker[verified].copy()
+        if verified_only
+        else tracker.copy()
+    )
+
+    completed = evaluation[
+        evaluation["Outcome"].isin(
+            [
+                "Scored",
+                "Did Not Score",
             ]
+        )
+    ].copy()
 
-        tracker_metrics(evaluation)
+    completed["Actual"] = (
+        completed["Outcome"] == "Scored"
+    ).astype(int)
 
-        st.download_button(
-            "Download Prediction Backup",
-            frame.to_csv(index=False),
-            "td_edge_predictions.csv",
-            "text/csv",
+    a, b, c = st.columns(3)
+
+    a.metric(
+        "Total Predictions",
+        len(tracker),
+    )
+
+    b.metric(
+        "Completed Evaluation Records",
+        len(completed),
+    )
+
+    if not completed.empty:
+        metrics = model_metrics(
+            completed["Actual"],
+            completed["Probability"],
         )
 
-        st.warning(
-            "Download a CSV backup before closing "
-            "the session. Session storage may "
-            "be lost when Streamlit restarts."
+        c.metric(
+            "Brier Score",
+            f"{metrics['Brier Score']:.5f}",
         )
 
-        confirm = st.checkbox(
-            "Confirm clearing all saved predictions"
-        )
+        rows = []
 
-        if st.button(
-            "Clear Prediction Tracker",
-            disabled=not confirm,
+        for (model, market), group in completed.groupby(
+            ["Model", "Market"]
         ):
-            st.session_state.predictions = []
-            st.rerun()
+            rows.append({
+                "Model": model,
+                "Market": market,
+                **model_metrics(
+                    group["Actual"],
+                    group["Probability"],
+                ),
+            })
+
+        st.subheader(
+            "Prediction Performance"
+        )
+
+        display_table(
+            pd.DataFrame(rows).round(5)
+        )
+
+        if "Sportsbook Odds" in completed.columns:
+            completed["Decimal Odds"] = completed[
+                "Sportsbook Odds"
+            ].map(decimal_odds)
+
+            priced = completed.dropna(
+                subset=["Decimal Odds"]
+            ).copy()
+
+            if not priced.empty:
+                priced["Hypothetical Return"] = (
+                    np.where(
+                        priced["Actual"] == 1,
+                        priced["Decimal Odds"] - 1,
+                        -1,
+                    )
+                )
+
+                st.subheader(
+                    "Hypothetical Flat-Stake Results"
+                )
+
+                a, b = st.columns(2)
+
+                a.metric(
+                    "Priced Predictions",
+                    len(priced),
+                )
+
+                b.metric(
+                    "Hypothetical ROI",
+                    f"{priced['Hypothetical Return'].mean()*100:.2f}%",
+                )
 
     else:
-        st.info(
-            "No saved predictions yet."
+        c.metric(
+            "Brier Score",
+            "Pending",
         )
+
+    st.warning(
+        "Export your prediction backup before closing "
+        "the session. Session state is not permanent "
+        "cloud storage. Imported timestamps and manual "
+        "outcomes are not independently authenticated."
+    )
+
+    download_csv(
+        tracker,
+        "td_edge_20_prediction_backup.csv",
+    )
+
+    confirm = st.checkbox(
+        "Confirm Clearing All Predictions"
+    )
+
+    if st.button(
+        "Clear Prediction Tracker",
+        disabled=not confirm,
+    ):
+        st.session_state.predictions = []
+
+        st.rerun()
 
 
 # ============================================================
@@ -6774,108 +6461,110 @@ elif page == "Performance Tracker":
 # ============================================================
 
 elif page == "Closing Line Analysis":
-
     st.title("Closing Line Analysis")
 
-    frame = tracker_frame()
-
-    st.caption(
-        "Closing odds must be entered manually "
-        "in the Performance Tracker. This page "
-        "does not retrieve live sportsbook prices."
+    tracker = pd.DataFrame(
+        st.session_state.predictions
     )
 
-    if frame.empty:
+    if tracker.empty:
         st.info(
-            "Record predictions in the "
-            "Performance Tracker first."
+            "Record predictions and enter closing "
+            "prices in the Performance Tracker."
         )
 
-    else:
-        frame["Entry Decimal"] = frame[
-            "Sportsbook Odds"
-        ].map(decimal_odds)
+        st.stop()
 
-        frame["Closing Decimal"] = frame[
-            "Closing Odds"
-        ].map(decimal_odds)
+    required = [
+        "Sportsbook Odds",
+        "Closing Odds",
+    ]
 
-        frame = frame.dropna(
-            subset=[
-                "Entry Decimal",
-                "Closing Decimal",
+    if not all(
+        c in tracker.columns
+        for c in required
+    ):
+        st.info(
+            "Opening and closing odds are required."
+        )
+
+        st.stop()
+
+    tracker["Opening Implied"] = tracker[
+        "Sportsbook Odds"
+    ].map(implied_probability)
+
+    tracker["Closing Implied"] = tracker[
+        "Closing Odds"
+    ].map(implied_probability)
+
+    result = tracker.dropna(
+        subset=[
+            "Opening Implied",
+            "Closing Implied",
+        ]
+    ).copy()
+
+    if result.empty:
+        st.info(
+            "No paired opening and closing prices."
+        )
+
+        st.stop()
+
+    result["Closing Line Movement (pp)"] = (
+        result["Closing Implied"]
+        - result["Opening Implied"]
+    ) * 100
+
+    result["Closing Price Relative Value %"] = [
+        (
+            decimal_odds(opening)
+            / decimal_odds(closing)
+            - 1
+        ) * 100
+        for opening, closing in zip(
+            result["Sportsbook Odds"],
+            result["Closing Odds"],
+        )
+    ]
+
+    a, b, c = st.columns(3)
+
+    a.metric(
+        "Paired Prices",
+        len(result),
+    )
+
+    b.metric(
+        "Average Closing Movement",
+        f"{result['Closing Line Movement (pp)'].mean():.2f} pp",
+    )
+
+    c.metric(
+        "Positive Price Movement",
+        f"{(result['Closing Line Movement (pp)']>0).mean()*100:.1f}%",
+    )
+
+    display_table(
+        result[
+            [
+                "Player",
+                "Market",
+                "Sportsbook Odds",
+                "Closing Odds",
+                "Closing Line Movement (pp)",
+                "Closing Price Relative Value %",
             ]
-        ).copy()
+        ].round(3)
+    )
 
-        if frame.empty:
-            st.info(
-                "No predictions contain both "
-                "entry and closing prices."
-            )
-
-        else:
-            frame["Entry Implied %"] = (
-                100 / frame["Entry Decimal"]
-            )
-
-            frame["Closing Implied %"] = (
-                100 / frame["Closing Decimal"]
-            )
-
-            frame["Closing Line Difference (pp)"] = (
-                frame["Closing Implied %"]
-                - frame["Entry Implied %"]
-            )
-
-            frame["Price Improvement %"] = (
-                (
-                    frame["Entry Decimal"]
-                    / frame["Closing Decimal"]
-                ) - 1
-            ) * 100
-
-            c1, c2, c3 = st.columns(3)
-
-            c1.metric(
-                "Matched Prices",
-                len(frame),
-            )
-
-            c2.metric(
-                "Average Price Improvement",
-                f'{frame["Price Improvement %"].mean():+.2f}%',
-            )
-
-            c3.metric(
-                "Positive Price Improvement",
-                f'{100 * (frame["Price Improvement %"] > 0).mean():.1f}%',
-            )
-
-            show_table(
-                frame[
-                    [
-                        "Season",
-                        "Week",
-                        "Player",
-                        "Market",
-                        "Sportsbook Odds",
-                        "Closing Odds",
-                        "Entry Implied %",
-                        "Closing Implied %",
-                        "Closing Line Difference (pp)",
-                        "Price Improvement %",
-                        "Pregame Verified",
-                    ]
-                ].round(4),
-                "closing_line_analysis.csv",
-            )
-
-            st.caption(
-                "Price improvement is not proof "
-                "of predictive skill or profitability. "
-                "Prices and timestamps require "
-                "independent verification."
-            )
+    st.caption(
+        "Closing price movement is descriptive. "
+        "Prices should refer to the same sportsbook "
+        "market and settlement terms. Raw implied "
+        "probabilities include bookmaker margin."
+    )
 
 
 # ============================================================
@@ -6883,180 +6572,179 @@ elif page == "Closing Line Analysis":
 # ============================================================
 
 elif page == "Data Quality Center":
-
     st.title("Data Quality Center")
 
-    schedule_completed = completed_games(
-        schedule
-    )
+    checks = []
 
-    pbp_games = set(
-        pbp["game_id"].unique()
-    )
+    checks.append({
+        "Dataset": "Weekly Player Statistics",
+        "Status": "Available",
+        "Rows": len(players),
+        "Latest Week": latest_week,
+    })
 
-    schedule_games = set(
-        schedule_completed["game_id"].unique()
-    )
+    checks.append({
+        "Dataset": "NFL Schedule",
+        "Status": "Available",
+        "Rows": len(schedule),
+        "Latest Week": schedule["week"].max(),
+    })
 
-    missing_games = (
-        schedule_games - pbp_games
-    )
+    try:
+        pbp = load_pbp(season)
 
-    c1, c2, c3, c4 = st.columns(4)
+        checks.append({
+            "Dataset": "Play-by-Play",
+            "Status": "Available",
+            "Rows": len(pbp),
+            "Latest Week": pbp["week"].max(),
+        })
 
-    c1.metric(
-        "Player Records",
-        len(players),
-    )
-
-    c2.metric(
-        "Play-by-Play Records",
-        len(pbp),
-    )
-
-    c3.metric(
-        "Opportunity Records",
-        len(plays),
-    )
-
-    c4.metric(
-        "Roster Records",
-        len(rosters),
-    )
-
-    diagnostics = pd.DataFrame([
-        {
-            "Check": "Player data available",
-            "Result": not players.empty,
-            "Details": (
-                f"Latest week: "
-                f"{players['week'].max()}"
-            ),
-        },
-        {
-            "Check": "Play-by-play data available",
-            "Result": not pbp.empty,
-            "Details": (
-                f"Latest week: "
-                f"{pbp['week'].max()}"
-            ),
-        },
-        {
-            "Check": "Completed games covered by play-by-play",
-            "Result": len(missing_games) == 0,
-            "Details": (
-                f"{len(missing_games)} missing games"
-            ),
-        },
-        {
-            "Check": "Roster data available",
-            "Result": not rosters.empty,
-            "Details": (
-                "Weekly snapshots available"
-                if "week" in rosters.columns
-                else "Weekly snapshots unavailable"
-            ),
-        },
-        {
-            "Check": "First-touchdown records available",
-            "Result": not first.empty,
-            "Details": (
-                f"{len(first)} games with "
-                "identified touchdown events"
-            ),
-        },
-        {
-            "Check": "Historical model training loaded",
-            "Result": not st.session_state[
-                "backtest_data"
-            ].empty,
-            "Details": (
-                f"{len(st.session_state['backtest_data'])}"
-                " observations"
-            ),
-        },
-        {
-            "Check": "Permanent cloud storage",
-            "Result": False,
-            "Details": (
-                "CSV backups required"
-            ),
-        },
-        {
-            "Check": "Automated sportsbook odds feed",
-            "Result": False,
-            "Details": (
-                "Manual odds entry or CSV import"
-            ),
-        },
-    ])
-
-    show_table(diagnostics)
-
-    if missing_games:
-        st.subheader(
-            "Completed Games Missing Play-by-Play"
+        opportunities = build_opportunities(
+            season
         )
 
-        st.write(
-            sorted(missing_games)
+        checks.append({
+            "Dataset": "Player Opportunities",
+            "Status": "Available",
+            "Rows": len(opportunities),
+            "Latest Week": opportunities["week"].max(),
+        })
+
+        first = first_touchdowns(season)
+
+        checks.append({
+            "Dataset": "First Touchdown Records",
+            "Status": "Available",
+            "Rows": len(first),
+            "Latest Week": first["week"].max(),
+        })
+
+        missing_first = int(
+            first["First Scorer"].isna().sum()
         )
 
-    st.subheader(
-        "Weekly Data Coverage"
-    )
+        st.metric(
+            "Unidentified First TD Scorers",
+            missing_first,
+        )
 
-    player_counts = players.groupby(
-        "week"
-    ).agg(
-        Player_Records=("player_id", "size"),
-        Players=("player_id", "nunique"),
-        Touchdowns=("touchdowns", "sum"),
-    )
+    except Exception as exc:
+        checks.append({
+            "Dataset": "Play-by-Play",
+            "Status": str(exc),
+            "Rows": 0,
+            "Latest Week": np.nan,
+        })
 
-    play_counts = pbp.groupby(
-        "week"
-    ).agg(
-        Plays=("game_id", "size"),
-        Games=("game_id", "nunique"),
-    )
+    rosters = load_rosters(season)
 
-    coverage = player_counts.join(
-        play_counts,
-        how="outer",
-    ).reset_index()
+    checks.append({
+        "Dataset": "Weekly Rosters",
+        "Status": (
+            "Available"
+            if not rosters.empty
+            else "Unavailable"
+        ),
+        "Rows": len(rosters),
+        "Latest Week": (
+            rosters["week"].max()
+            if not rosters.empty
+            else np.nan
+        ),
+    })
 
-    show_table(
-        coverage,
-        "data_quality_coverage.csv",
+    checks.append({
+        "Dataset": "Machine Learning",
+        "Status": (
+            "Installed"
+            if ML_AVAILABLE
+            else "Not Installed"
+        ),
+        "Rows": np.nan,
+        "Latest Week": np.nan,
+    })
+
+    display_table(
+        pd.DataFrame(checks)
     )
 
     st.subheader(
-        "Data Source Information"
+        "Data Integrity Checks"
     )
 
-    st.write(
-        {
-            "Player Statistics": (
-                f"stats_player_week_{season}.parquet"
-            ),
-            "Play-by-Play": (
-                f"play_by_play_{season}.parquet"
-            ),
-            "Schedule": SCHEDULE_URL,
-            "Roster Source": (
-                rosters["source_file"].iloc[0]
-                if (
-                    not rosters.empty
-                    and "source_file"
-                    in rosters.columns
-                )
-                else "Unavailable"
-            ),
-            "Cache Duration": "1 hour",
-            "Latest Player Week": latest_week,
-            "Version": VERSION,
-        }
+    duplicates = players.duplicated(
+        [
+            "player_id",
+            "week",
+        ]
+    ).sum()
+
+    a, b, c = st.columns(3)
+
+    a.metric(
+        "Duplicate Player-Week Rows",
+        int(duplicates),
+    )
+
+    b.metric(
+        "Missing Player IDs",
+        int(
+            players["player_id"].isna().sum()
+        ),
+    )
+
+    c.metric(
+        "Completed Games",
+        len(
+            completed_schedule(schedule)
+        ),
+    )
+
+    st.subheader(
+        "Source Configuration"
+    )
+
+    st.json({
+        "Version": VERSION,
+        "Player Statistics": (
+            f"stats_player_week_{season}.parquet"
+        ),
+        "Play-by-Play": (
+            f"play_by_play_{season}.parquet"
+        ),
+        "Schedule": SCHEDULE_URL,
+        "Roster Source": (
+            rosters["source_file"].iloc[0]
+            if not rosters.empty
+            else "Unavailable"
+        ),
+        "Cache Duration": "1 hour",
+        "Latest Player Data Week": latest_week,
+        "Machine Learning Available": ML_AVAILABLE,
+        "Live Sportsbook API": False,
+        "Live Injury API": False,
+        "Permanent Cloud Database": False,
+    })
+
+    st.subheader(
+        "Research Limitations"
+    )
+
+    st.markdown(
+        """
+        - NFL data may be delayed or revised.
+        - Roster records may not reflect game-day availability.
+        - Touchdown statistics focus on rushing and receiving scores.
+        - First-touchdown coverage depends on scorer identification.
+        - Historical backtests are not guaranteed future performance.
+        - Simulation correlation assumptions require further validation.
+        - Confidence grades are descriptive research scores.
+        - Historical odds must be supplied by the user.
+        - Prediction backups are required for durable storage.
+        - No model establishes profitability without appropriate
+          prospective testing and verified market prices.
+        """
     )
 
 
@@ -7070,5 +6758,5 @@ st.caption(
     f"TD Edge Analytics | Version {VERSION} | "
     "Advanced NFL Statistical Research | "
     "Data provided by nflverse | "
-    "Experimental models require independent validation."
+    "Experimental probability estimates require validation."
 )
