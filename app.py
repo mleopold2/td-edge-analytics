@@ -1,6 +1,7 @@
 
 import streamlit as st
 import pandas as pd
+import numpy as np
 import requests
 from io import BytesIO
 from datetime import datetime
@@ -15,55 +16,46 @@ st.markdown("""
 <style>
 [data-testid="stMetric"] {
     padding: 18px;
-    border-radius: 12px;
     border: 1px solid #64748b;
+    border-radius: 12px;
 }
 </style>
 """, unsafe_allow_html=True)
 
 st.title("🏈 TD EDGE ANALYTICS")
-st.caption("NFL Touchdown Intelligence | Version 2.0")
+st.caption("NFL Touchdown Intelligence | Version 3.0")
+
+BASE = (
+    "https://github.com/nflverse/"
+    "nflverse-data/releases/download/"
+)
+
+POSITIONS = ["QB", "RB", "WR", "TE", "FB"]
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_nfl_data(season):
-    url = (
-        "https://github.com/nflverse/nflverse-data/"
-        "releases/download/stats_player/"
-        f"stats_player_week_{season}.parquet"
+def download_data(path, columns=None):
+    response = requests.get(
+        BASE + path,
+        timeout=120
     )
-
-    response = requests.get(url, timeout=60)
     response.raise_for_status()
 
-    df = pd.read_parquet(BytesIO(response.content))
+    return pd.read_parquet(
+        BytesIO(response.content),
+        columns=columns
+    )
 
-    required = [
-        "player_id",
-        "player_display_name",
-        "position",
-        "team",
-        "week",
-        "season_type",
-        "rushing_tds",
-        "receiving_tds",
-        "carries",
-        "targets",
-        "receptions",
-        "rushing_yards",
-        "receiving_yards"
-    ]
 
-    missing = [c for c in required if c not in df.columns]
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_player_data(season):
 
-    if missing:
-        raise ValueError(
-            "Missing data columns: " + ", ".join(missing)
-        )
-
-    df = df[df["season_type"] == "REG"].copy()
+    df = download_data(
+        f"stats_player/stats_player_week_{season}.parquet"
+    )
 
     df = df[
-        df["position"].isin(["QB", "RB", "WR", "TE", "FB"])
+        (df["season_type"] == "REG") &
+        (df["position"].isin(POSITIONS))
     ].copy()
 
     numeric = [
@@ -82,7 +74,8 @@ def load_nfl_data(season):
         ).fillna(0)
 
     df["touchdowns"] = (
-        df["rushing_tds"] + df["receiving_tds"]
+        df["rushing_tds"] +
+        df["receiving_tds"]
     )
 
     df["scored_td"] = (
@@ -96,6 +89,128 @@ def load_nfl_data(season):
     return df.sort_values("week")
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_play_data(season):
+
+    columns = [
+        "game_id",
+        "game_date",
+        "week",
+        "season_type",
+        "posteam",
+        "defteam",
+        "yardline_100",
+        "play_type",
+        "rusher_player_id",
+        "receiver_player_id",
+        "rush_attempt",
+        "pass_attempt",
+        "rush_touchdown",
+        "pass_touchdown",
+        "no_play",
+        "qb_kneel",
+        "qb_spike"
+    ]
+
+    df = download_data(
+        f"pbp/play_by_play_{season}.parquet",
+        columns=columns
+    )
+
+    df = df[
+        (df["season_type"] == "REG") &
+        (df["no_play"].fillna(0) == 0) &
+        (df["qb_kneel"].fillna(0) == 0) &
+        (df["qb_spike"].fillna(0) == 0)
+    ].copy()
+
+    return df
+
+
+def build_opportunities(pbp):
+
+    rush = pbp[
+        (pbp["rush_attempt"] == 1) &
+        pbp["rusher_player_id"].notna()
+    ].copy()
+
+    rush["player_id"] = rush["rusher_player_id"]
+    rush["carry"] = 1
+    rush["target"] = 0
+    rush["td"] = rush["rush_touchdown"].fillna(0)
+
+    receiving = pbp[
+        (pbp["pass_attempt"] == 1) &
+        pbp["receiver_player_id"].notna()
+    ].copy()
+
+    receiving["player_id"] = (
+        receiving["receiver_player_id"]
+    )
+
+    receiving["carry"] = 0
+    receiving["target"] = 1
+    receiving["td"] = (
+        receiving["pass_touchdown"].fillna(0)
+    )
+
+    keep = [
+        "player_id",
+        "game_id",
+        "week",
+        "posteam",
+        "defteam",
+        "yardline_100",
+        "carry",
+        "target",
+        "td"
+    ]
+
+    plays = pd.concat(
+        [rush[keep], receiving[keep]],
+        ignore_index=True
+    )
+
+    plays["opportunity"] = (
+        plays["carry"] + plays["target"]
+    )
+
+    plays["rz_carry"] = (
+        (plays["yardline_100"] <= 20) &
+        (plays["carry"] == 1)
+    ).astype(int)
+
+    plays["rz_target"] = (
+        (plays["yardline_100"] <= 20) &
+        (plays["target"] == 1)
+    ).astype(int)
+
+    plays["goal_carry"] = (
+        (plays["yardline_100"] <= 5) &
+        (plays["carry"] == 1)
+    ).astype(int)
+
+    plays["goal_target"] = (
+        (plays["yardline_100"] <= 5) &
+        (plays["target"] == 1)
+    ).astype(int)
+
+    plays["rz_opportunity"] = (
+        plays["rz_carry"] +
+        plays["rz_target"]
+    )
+
+    return plays
+
+
+def show_table(df):
+    st.dataframe(
+        df,
+        hide_index=True,
+        use_container_width=True
+    )
+
+
 st.sidebar.header("Navigation")
 
 page = st.sidebar.radio(
@@ -104,9 +219,10 @@ page = st.sidebar.radio(
         "Dashboard",
         "Player Analytics",
         "Recent Performance",
-        "ATD Calculator",
         "Red Zone Report",
         "Defensive Matchups",
+        "Team Opportunity Share",
+        "ATD Calculator",
         "Injury Impact",
         "Historical Backtesting",
         "Performance Tracker"
@@ -115,22 +231,29 @@ page = st.sidebar.radio(
 
 st.sidebar.divider()
 
-year = datetime.now().year
+today = datetime.now()
+
+current_season = (
+    today.year - 1
+    if today.month <= 7
+    else today.year
+)
 
 season = st.sidebar.selectbox(
     "NFL Season",
-    list(range(year, 2019, -1))
+    list(range(current_season, 2019, -1))
 )
 
 if st.sidebar.button("Refresh NFL Data"):
-    load_nfl_data.clear()
+    st.cache_data.clear()
 
-st.sidebar.caption("Data source: NFLverse")
+st.sidebar.caption("Source: NFLverse")
 st.sidebar.caption("No paid APIs connected.")
+
 
 if page == "ATD Calculator":
 
-    st.header("Touchdown Probability Calculator")
+    st.header("Anytime Touchdown Calculator")
 
     odds = st.number_input(
         "American Odds",
@@ -168,41 +291,53 @@ if page == "ATD Calculator":
     )
 
     st.warning(
-        "Manually entered probabilities are not "
-        "validated predictions."
+        "Entered probabilities are hypothetical "
+        "and are not validated predictions."
     )
 
     st.stop()
 
-pending_pages = [
-    "Red Zone Report",
-    "Defensive Matchups",
+
+if page in [
     "Injury Impact",
     "Historical Backtesting",
     "Performance Tracker"
-]
-
-if page in pending_pages:
+]:
     st.header(page)
-    st.info("This module is not connected yet.")
+    st.info("This module is pending development.")
     st.stop()
+
 
 try:
-    with st.spinner("Downloading NFL statistics..."):
-        df = load_nfl_data(season)
+
+    with st.spinner("Loading NFL player statistics..."):
+        df = load_player_data(season)
 
 except Exception as error:
-    st.error("Unable to load NFL data.")
+
+    st.error("Unable to load player statistics.")
     st.code(str(error))
-    st.info(
-        "Try selecting an earlier NFL season "
-        "or clicking Refresh NFL Data."
-    )
     st.stop()
 
+
 if df.empty:
-    st.warning("No regular season data available.")
+    st.warning("No player statistics available.")
     st.stop()
+
+
+latest_week = int(df["week"].max())
+
+st.sidebar.metric(
+    "Latest Player Data",
+    f"Week {latest_week}"
+)
+
+if season == current_season:
+    st.sidebar.caption(
+        "Check the latest completed NFL week "
+        "before relying on these statistics."
+    )
+
 
 summary = df.groupby(
     "player_id", as_index=False
@@ -228,38 +363,37 @@ summary["Opportunities/Game"] = (
     summary["Games"]
 ).round(1)
 
+
 if page == "Dashboard":
 
     st.header(f"{season} NFL Research Dashboard")
 
     a, b, c, d = st.columns(4)
 
-    a.metric("Players", df["player_id"].nunique())
+    a.metric("Players", len(summary))
     b.metric("Teams", df["team"].nunique())
-    c.metric("Latest Week", int(df["week"].max()))
+    c.metric("Latest Week", latest_week)
     d.metric("Data Status", "Connected")
 
-    st.success(
-        "Historical NFL player statistics loaded."
-    )
-
-    st.subheader("Season Touchdown Statistics")
+    st.success("NFL player statistics loaded.")
 
     positions = st.multiselect(
         "Positions",
-        ["QB", "RB", "WR", "TE", "FB"],
+        POSITIONS,
         default=["RB", "WR", "TE"]
     )
 
     filtered = summary[
         summary["Position"].isin(positions)
-    ]
+    ].sort_values(
+        "Touchdowns",
+        ascending=False
+    )
 
-    st.dataframe(
+    st.subheader("Season Touchdown Statistics")
+
+    show_table(
         filtered.drop(columns=["player_id"])
-        .sort_values("Touchdowns", ascending=False),
-        hide_index=True,
-        use_container_width=True
     )
 
     st.download_button(
@@ -268,6 +402,7 @@ if page == "Dashboard":
         file_name=f"nfl_stats_{season}.csv",
         mime="text/csv"
     )
+
 
 elif page == "Player Analytics":
 
@@ -282,8 +417,8 @@ elif page == "Player Analytics":
     }
 
     player_id = st.selectbox(
-        "Search for an NFL player",
-        options=list(labels.keys()),
+        "Search for a player",
+        list(labels.keys()),
         format_func=lambda x: labels[x]
     )
 
@@ -298,14 +433,20 @@ elif page == "Player Analytics":
     a, b, c, d = st.columns(4)
 
     a.metric("Recorded Games", len(player))
-    b.metric("Total TDs", int(player["touchdowns"].sum()))
+
+    b.metric(
+        "Total TDs",
+        int(player["touchdowns"].sum())
+    )
+
     c.metric(
         "Historical TD Frequency",
-        f'{player["scored_td"].mean() * 100:.1f}%'
+        f'{player["scored_td"].mean()*100:.1f}%'
     )
+
     d.metric(
-        "Last 5 Games TD Frequency",
-        f'{recent["scored_td"].mean() * 100:.1f}%'
+        "Last 5 TD Frequency",
+        f'{recent["scored_td"].mean()*100:.1f}%'
     )
 
     st.subheader("Weekly Offensive Opportunities")
@@ -322,9 +463,7 @@ elif page == "Player Analytics":
         player.set_index("week")["touchdowns"]
     )
 
-    st.subheader("Game-by-Game Statistics")
-
-    st.dataframe(
+    show_table(
         player[[
             "week",
             "team",
@@ -334,24 +473,17 @@ elif page == "Player Analytics":
             "rushing_yards",
             "receiving_yards",
             "touchdowns"
-        ]].sort_values("week", ascending=False),
-        hide_index=True,
-        use_container_width=True
+        ]].sort_values("week", ascending=False)
     )
+
 
 elif page == "Recent Performance":
 
-    st.header("Recent NFL Player Performance")
+    st.header("Recent Player Usage Trends")
 
     games = st.slider(
-        "Most Recent Recorded Games",
+        "Recent Recorded Games",
         3, 10, 5
-    )
-
-    position = st.multiselect(
-        "Position Filter",
-        ["QB", "RB", "WR", "TE", "FB"],
-        default=["RB", "WR", "TE"]
     )
 
     recent = (
@@ -371,7 +503,25 @@ elif page == "Recent Performance":
         Carries=("carries", "sum"),
         Targets=("targets", "sum"),
         TD_Games=("scored_td", "sum"),
-        Avg_Opportunities=("opportunities", "mean")
+        Recent_Usage=("opportunities", "mean")
+    )
+
+    trends = trends.merge(
+        summary[[
+            "player_id",
+            "Opportunities/Game"
+        ]],
+        on="player_id",
+        how="left"
+    )
+
+    trends["Usage Change"] = (
+        trends["Recent_Usage"] -
+        trends["Opportunities/Game"]
+    ).round(2)
+
+    trends["Recent_Usage"] = (
+        trends["Recent_Usage"].round(2)
     )
 
     trends["TD Frequency %"] = (
@@ -379,30 +529,295 @@ elif page == "Recent Performance":
         trends["Games"] * 100
     ).round(1)
 
-    trends["Avg_Opportunities"] = (
-        trends["Avg_Opportunities"].round(1)
+    positions = st.multiselect(
+        "Positions",
+        POSITIONS,
+        default=["RB", "WR", "TE"]
     )
 
     trends = trends[
-        trends["Position"].isin(position)
+        trends["Position"].isin(positions)
     ]
 
-    st.dataframe(
+    show_table(
         trends.drop(columns=["player_id"])
         .sort_values(
-            "Avg_Opportunities",
+            "Usage Change",
             ascending=False
-        ),
-        hide_index=True,
-        use_container_width=True
+        )
     )
+
+    st.caption(
+        "Usage change compares recent opportunities "
+        "per recorded game with the season average."
+    )
+
+
+else:
+
+    try:
+
+        with st.spinner(
+            "Loading NFL play-by-play data..."
+        ):
+            pbp = load_play_data(season)
+            plays = build_opportunities(pbp)
+
+    except Exception as error:
+
+        st.error(
+            "Unable to load play-by-play data."
+        )
+
+        st.code(str(error))
+
+        st.info(
+            "The regular player statistics pages "
+            "remain available."
+        )
+
+        st.stop()
+
+    if plays.empty:
+        st.warning("No play-by-play data available.")
+        st.stop()
+
+    pbp_week = int(plays["week"].max())
+
+    st.sidebar.metric(
+        "Latest Play-by-Play",
+        f"Week {pbp_week}"
+    )
+
+    last_date = pd.to_datetime(
+        pbp["game_date"],
+        errors="coerce"
+    ).max()
+
+    if pd.notna(last_date):
+        st.sidebar.caption(
+            f"Latest recorded game: {last_date.date()}"
+        )
+
+    if pbp_week != latest_week:
+        st.warning(
+            "Player and play-by-play data cover "
+            "different latest weeks."
+        )
+
+    weeks = st.slider(
+        "Weeks to Analyze",
+        1,
+        pbp_week,
+        min(5, pbp_week)
+    )
+
+    selected = plays[
+        plays["week"] > pbp_week - weeks
+    ].copy()
+
+    if page == "Red Zone Report":
+
+        st.header("Red Zone and Goal Line Report")
+
+        rz = selected.groupby(
+            "player_id", as_index=False
+        ).agg(
+            Opportunities=("opportunity", "sum"),
+            Red_Zone_Carries=("rz_carry", "sum"),
+            Red_Zone_Targets=("rz_target", "sum"),
+            Goal_Line_Carries=("goal_carry", "sum"),
+            Goal_Line_Targets=("goal_target", "sum"),
+            Red_Zone_Opportunities=(
+                "rz_opportunity", "sum"
+            ),
+            Touchdowns=("td", "sum")
+        )
+
+        rz = rz.merge(
+            summary[[
+                "player_id",
+                "Player",
+                "Team",
+                "Position"
+            ]],
+            on="player_id",
+            how="inner"
+        )
+
+        positions = st.multiselect(
+            "Positions",
+            POSITIONS,
+            default=["RB", "WR", "TE"]
+        )
+
+        rz = rz[
+            rz["Position"].isin(positions)
+        ]
+
+        rz = rz.sort_values(
+            "Red_Zone_Opportunities",
+            ascending=False
+        )
+
+        show_table(rz[[
+            "Player",
+            "Team",
+            "Position",
+            "Opportunities",
+            "Red_Zone_Carries",
+            "Red_Zone_Targets",
+            "Goal_Line_Carries",
+            "Goal_Line_Targets",
+            "Red_Zone_Opportunities",
+            "Touchdowns"
+        ]])
+
+        st.caption(
+            "Red zone = inside or at the 20. "
+            "Goal line = inside or at the 5. "
+            "Touchdowns include all field positions."
+        )
+
+
+    elif page == "Defensive Matchups":
+
+        st.header("Defensive Matchup Statistics")
+
+        defense = selected.merge(
+            summary[["player_id", "Position"]],
+            on="player_id",
+            how="left"
+        )
+
+        position = st.selectbox(
+            "Offensive Position",
+            ["All", "RB", "WR", "TE", "QB", "FB"]
+        )
+
+        games = (
+            pbp[
+                pbp["week"] > pbp_week - weeks
+            ]
+            .groupby("defteam")["game_id"]
+            .nunique()
+            .rename("Games")
+        )
+
+        if position != "All":
+            defense = defense[
+                defense["Position"] == position
+            ]
+
+        report = defense.groupby(
+            "defteam"
+        ).agg(
+            Touchdowns_Allowed=("td", "sum"),
+            Opportunities_Allowed=(
+                "opportunity", "sum"
+            ),
+            Red_Zone_Allowed=(
+                "rz_opportunity", "sum"
+            )
+        )
+
+        report = report.reindex(
+            games.index,
+            fill_value=0
+        ).join(games)
+
+        report["TDs Allowed/Game"] = (
+            report["Touchdowns_Allowed"] /
+            report["Games"]
+        ).round(2)
+
+        report = report.reset_index().rename(
+            columns={"defteam": "Defense"}
+        )
+
+        show_table(
+            report.sort_values(
+                "TDs Allowed/Game",
+                ascending=False
+            )
+        )
+
+        st.caption(
+            "Historical rushing and receiving "
+            "touchdowns allowed. Position labels "
+            "come from weekly player statistics."
+        )
+
+
+    elif page == "Team Opportunity Share":
+
+        st.header("Team Offensive Opportunity Share")
+
+        team = st.selectbox(
+            "Select Team",
+            sorted(
+                selected["posteam"]
+                .dropna().unique()
+            )
+        )
+
+        team_plays = selected[
+            selected["posteam"] == team
+        ]
+
+        total = team_plays["opportunity"].sum()
+
+        rz_total = (
+            team_plays["rz_opportunity"].sum()
+        )
+
+        share = team_plays.groupby(
+            "player_id", as_index=False
+        ).agg(
+            Opportunities=("opportunity", "sum"),
+            Red_Zone=("rz_opportunity", "sum"),
+            Goal_Line_Carries=("goal_carry", "sum"),
+            Touchdowns=("td", "sum")
+        )
+
+        share = share.merge(
+            summary[[
+                "player_id",
+                "Player",
+                "Position"
+            ]],
+            on="player_id",
+            how="left"
+        )
+
+        share["Opportunity Share %"] = (
+            share["Opportunities"] /
+            max(total, 1) * 100
+        ).round(1)
+
+        share["Red Zone Share %"] = (
+            share["Red_Zone"] /
+            max(rz_total, 1) * 100
+        ).round(1)
+
+        show_table(
+            share.drop(columns=["player_id"])
+            .sort_values(
+                "Opportunity Share %",
+                ascending=False
+            )
+        )
+
+        st.caption(
+            "Shares use recorded carries and targets, "
+            "not all offensive snaps."
+        )
+
 
 st.divider()
 
 st.caption(
-    "Source: NFLverse public weekly player statistics. "
-    "Touchdowns include rushing and receiving scores only. "
-    "Recorded games may exclude some appearances. "
-    "Historical touchdown frequency is not a future "
-    "touchdown probability."
+    "TD Edge Analytics | NFLverse public data | "
+    "Historical research only. "
+    "No guaranteed outcomes."
 )
