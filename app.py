@@ -22,7 +22,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.title("🏈 TD EDGE ANALYTICS")
-st.caption("NFL Touchdown Intelligence | Version 4.0")
+st.caption("NFL Touchdown Intelligence | Version 5.0")
 
 BASE = (
     "https://github.com/nflverse/"
@@ -34,10 +34,15 @@ POSITIONS = ["QB", "RB", "WR", "TE", "FB"]
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def download_data(path, columns=None):
-    response = requests.get(BASE + path, timeout=120)
+    response = requests.get(
+        BASE + path,
+        timeout=120
+    )
     response.raise_for_status()
 
-    file = pq.ParquetFile(BytesIO(response.content))
+    file = pq.ParquetFile(
+        BytesIO(response.content)
+    )
 
     if columns is not None:
         missing = [
@@ -47,14 +52,18 @@ def download_data(path, columns=None):
 
         if missing:
             raise ValueError(
-                "Unavailable fields: " + ", ".join(missing)
+                "Unavailable fields: " +
+                ", ".join(missing)
             )
 
-    return file.read(columns=columns).to_pandas()
+    return file.read(
+        columns=columns
+    ).to_pandas()
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_player_data(season):
+
     df = download_data(
         f"stats_player/stats_player_week_{season}.parquet"
     )
@@ -76,11 +85,13 @@ def load_player_data(season):
 
     for col in numeric:
         df[col] = pd.to_numeric(
-            df[col], errors="coerce"
+            df[col],
+            errors="coerce"
         ).fillna(0)
 
     df["touchdowns"] = (
-        df["rushing_tds"] + df["receiving_tds"]
+        df["rushing_tds"] +
+        df["receiving_tds"]
     )
 
     df["scored_td"] = (
@@ -88,7 +99,8 @@ def load_player_data(season):
     ).astype(int)
 
     df["opportunities"] = (
-        df["carries"] + df["targets"]
+        df["carries"] +
+        df["targets"]
     )
 
     return df.sort_values("week")
@@ -96,6 +108,7 @@ def load_player_data(season):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_play_data(season):
+
     columns = [
         "game_id",
         "game_date",
@@ -125,7 +138,37 @@ def load_play_data(season):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
+def load_schedule(season):
+
+    url = (
+        "https://raw.githubusercontent.com/"
+        "nflverse/nfldata/master/data/games.csv"
+    )
+
+    response = requests.get(
+        url,
+        timeout=60
+    )
+
+    response.raise_for_status()
+
+    schedule = pd.read_csv(
+        BytesIO(response.content)
+    )
+
+    schedule = schedule[
+        (schedule["season"] == season) &
+        (schedule["game_type"] == "REG")
+    ].copy()
+
+    return schedule.sort_values(
+        ["week", "gameday"]
+    )
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
 def build_opportunities(pbp):
+
     rush = pbp[
         (pbp["rush_attempt"] == 1) &
         pbp["rusher_player_id"].notna()
@@ -164,56 +207,43 @@ def build_opportunities(pbp):
     )
 
     plays["opportunity"] = (
-        plays["carry"] + plays["target"]
+        plays["carry"] +
+        plays["target"]
     )
 
     red_zone = plays["yardline_100"].between(1, 20)
     goal_line = plays["yardline_100"].between(1, 5)
 
     plays["rz_carry"] = (
-        red_zone & (plays["carry"] == 1)
+        red_zone &
+        (plays["carry"] == 1)
     ).astype(int)
 
     plays["rz_target"] = (
-        red_zone & (plays["target"] == 1)
+        red_zone &
+        (plays["target"] == 1)
     ).astype(int)
 
     plays["goal_carry"] = (
-        goal_line & (plays["carry"] == 1)
+        goal_line &
+        (plays["carry"] == 1)
     ).astype(int)
 
     plays["goal_target"] = (
-        goal_line & (plays["target"] == 1)
+        goal_line &
+        (plays["target"] == 1)
     ).astype(int)
 
     plays["rz_opportunity"] = (
-        plays["rz_carry"] + plays["rz_target"]
+        plays["rz_carry"] +
+        plays["rz_target"]
     )
 
     return plays
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_schedule(season):
-    url = (
-        "https://raw.githubusercontent.com/"
-        "nflverse/nfldata/master/data/games.csv"
-    )
-
-    response = requests.get(url, timeout=60)
-    response.raise_for_status()
-
-    schedule = pd.read_csv(BytesIO(response.content))
-
-    schedule = schedule[
-        (schedule["season"] == season) &
-        (schedule["game_type"] == "REG")
-    ].copy()
-
-    return schedule.sort_values(["week", "gameday"])
-
-
 def show_table(df):
+
     st.dataframe(
         df,
         hide_index=True,
@@ -222,11 +252,146 @@ def show_table(df):
 
 
 def download_table(df, name):
+
     st.download_button(
         "Download Report",
         df.to_csv(index=False),
         file_name=name,
         mime="text/csv"
+    )
+
+
+def summarize_players(data):
+
+    result = data.groupby(
+        "player_id",
+        as_index=False
+    ).agg(
+        Player=("player_display_name", "last"),
+        Team=("team", "last"),
+        Position=("position", "last"),
+        Games=("week", "nunique"),
+        Touchdowns=("touchdowns", "sum"),
+        TD_Games=("scored_td", "sum"),
+        Carries=("carries", "sum"),
+        Targets=("targets", "sum"),
+        Opportunities=("opportunities", "sum")
+    )
+
+    result["TD Frequency %"] = (
+        result["TD_Games"] /
+        result["Games"] * 100
+    ).round(1)
+
+    result["Opportunities/Game"] = (
+        result["Opportunities"] /
+        result["Games"]
+    ).round(1)
+
+    result["Carries/Game"] = (
+        result["Carries"] /
+        result["Games"]
+    ).round(1)
+
+    result["Targets/Game"] = (
+        result["Targets"] /
+        result["Games"]
+    ).round(1)
+
+    return result
+
+
+def player_metadata(data):
+
+    return (
+        data.sort_values("week")
+        .drop_duplicates(
+            "player_id",
+            keep="last"
+        )[
+            [
+                "player_id",
+                "player_display_name",
+                "position",
+                "team"
+            ]
+        ]
+        .rename(
+            columns={
+                "player_display_name": "Player",
+                "position": "Position",
+                "team": "Team"
+            }
+        )
+    )
+
+
+def defensive_report(
+    plays,
+    pbp,
+    metadata,
+    position="All"
+):
+
+    merged = plays.merge(
+        metadata[
+            ["player_id", "Position"]
+        ],
+        on="player_id",
+        how="left"
+    )
+
+    if position != "All":
+        merged = merged[
+            merged["Position"] == position
+        ]
+
+    games = (
+        pbp.dropna(
+            subset=["defteam", "game_id"]
+        )
+        .groupby("defteam")["game_id"]
+        .nunique()
+        .rename("Games")
+        .reset_index()
+    )
+
+    defense = merged.groupby(
+        "defteam",
+        as_index=False
+    ).agg(
+        Touchdowns_Allowed=("td", "sum"),
+        Opportunities_Allowed=("opportunity", "sum"),
+        Red_Zone_Allowed=("rz_opportunity", "sum"),
+        Goal_Line_Carries_Allowed=("goal_carry", "sum")
+    )
+
+    defense = games.merge(
+        defense,
+        on="defteam",
+        how="left"
+    ).fillna(0)
+
+    defense["TDs Allowed/Game"] = (
+        defense["Touchdowns_Allowed"] /
+        defense["Games"]
+    ).round(2)
+
+    defense["Red Zone Allowed/Game"] = (
+        defense["Red_Zone_Allowed"] /
+        defense["Games"]
+    ).round(2)
+
+    defense["Goal Line Carries Allowed/Game"] = (
+        defense["Goal_Line_Carries_Allowed"] /
+        defense["Games"]
+    ).round(2)
+
+    return defense.rename(
+        columns={"defteam": "Defense"}
+    ).sort_values(
+        "TDs Allowed/Game",
+        ascending=False
     )
 
 
@@ -237,6 +402,7 @@ page = st.sidebar.radio(
     [
         "Dashboard",
         "NFL Schedule",
+        "Game Matchup Research",
         "Player Analytics",
         "Recent Performance",
         "Red Zone Report",
@@ -274,90 +440,122 @@ st.sidebar.caption("No paid APIs connected.")
 # NFL SCHEDULE
 
 if page == "NFL Schedule":
+
     st.header(f"{season} NFL Schedule")
 
     try:
         schedule = load_schedule(season)
 
-        if schedule.empty:
-            st.warning("No schedule data available.")
-            st.stop()
-
-        weeks = sorted(schedule["week"].unique())
-
-        unfinished = schedule[
-            schedule["home_score"].isna() &
-            schedule["away_score"].isna()
-        ]
-
-        default_week = (
-            unfinished["week"].min()
-            if not unfinished.empty
-            else weeks[-1]
-        )
-
-        week = st.selectbox(
-            "Select NFL Week",
-            weeks,
-            index=weeks.index(default_week)
-        )
-
-        games = schedule[schedule["week"] == week]
-
-        columns = [
-            "week",
-            "gameday",
-            "gametime",
-            "away_team",
-            "home_team",
-            "away_score",
-            "home_score"
-        ]
-
-        show_table(games[columns])
-
-        st.subheader("Games Without Recorded Final Scores")
-
-        show_table(unfinished[columns])
-
-        st.caption(
-            "Missing scores may indicate future games "
-            "or delayed source updates."
-        )
-
-        download_table(
-            schedule,
-            f"nfl_schedule_{season}.csv"
-        )
-
     except Exception as error:
-        st.error(f"Schedule unavailable: {error}")
+        st.error("Unable to load NFL schedule.")
+        st.code(str(error))
+        st.stop()
+
+    if schedule.empty:
+        st.warning("No schedule available.")
+        st.stop()
+
+    weeks = sorted(
+        schedule["week"].unique()
+    )
+
+    upcoming = schedule[
+        schedule["home_score"].isna() |
+        schedule["away_score"].isna()
+    ]
+
+    default_week = (
+        upcoming["week"].min()
+        if not upcoming.empty
+        else weeks[-1]
+    )
+
+    week = st.selectbox(
+        "Select NFL Week",
+        weeks,
+        index=weeks.index(default_week)
+    )
+
+    games = schedule[
+        schedule["week"] == week
+    ]
+
+    columns = [
+        "week",
+        "gameday",
+        "gametime",
+        "away_team",
+        "home_team",
+        "away_score",
+        "home_score"
+    ]
+
+    show_table(games[columns])
+
+    st.subheader(
+        "Games Without Recorded Final Scores"
+    )
+
+    show_table(
+        games[
+            games["home_score"].isna() |
+            games["away_score"].isna()
+        ][columns]
+    )
+
+    st.caption(
+        "Schedule times are supplied by NFLverse. "
+        "Missing scores do not necessarily mean "
+        "a game has not started."
+    )
+
+    download_table(
+        games[columns],
+        f"nfl_schedule_{season}_week_{week}.csv"
+    )
 
     st.stop()
 
 
-# ODDS CALCULATOR
+# ATD CALCULATOR
 
 if page == "ATD Calculator":
+
     st.header("Anytime Touchdown Calculator")
 
     odds = st.number_input(
         "American Odds",
-        min_value=100,
+        min_value=-10000,
         max_value=10000,
         value=400,
         step=25
     )
 
+    if -100 < odds < 100:
+        st.warning(
+            "Enter American odds of +100 or higher, "
+            "or -100 or lower."
+        )
+        st.stop()
+
     probability = st.slider(
         "Hypothetical TD Probability (%)",
-        0.0, 100.0, 25.0, 0.5
+        0.0,
+        100.0,
+        25.0,
+        0.5
     )
 
-    implied = 100 / (odds + 100)
+    if odds > 0:
+        implied = 100 / (odds + 100)
+        payout = odds / 100
+    else:
+        implied = abs(odds) / (abs(odds) + 100)
+        payout = 100 / abs(odds)
+
     p = probability / 100
 
-    ev = p * (odds / 100) - (1 - p)
+    ev = p * payout - (1 - p)
 
     a, b, c = st.columns(3)
 
@@ -384,26 +582,47 @@ if page == "ATD Calculator":
     st.stop()
 
 
-if page in ["Injury Impact", "Performance Tracker"]:
+# PENDING MODULES
+
+if page in [
+    "Injury Impact",
+    "Performance Tracker"
+]:
+
     st.header(page)
-    st.info("This module is pending development.")
+
+    st.info(
+        "This module is pending development."
+    )
+
     st.stop()
 
 
 # LOAD PLAYER STATISTICS
 
 try:
-    with st.spinner("Loading NFL player statistics..."):
+
+    with st.spinner(
+        "Loading NFL player statistics..."
+    ):
         df = load_player_data(season)
 
 except Exception as error:
-    st.error("Unable to load player statistics.")
+
+    st.error(
+        "Unable to load player statistics."
+    )
+
     st.code(str(error))
     st.stop()
 
 
 if df.empty:
-    st.warning("No player statistics available.")
+
+    st.warning(
+        "No player statistics available."
+    )
+
     st.stop()
 
 
@@ -418,36 +637,547 @@ st.sidebar.caption(
     "Verify data freshness before analyzing games."
 )
 
+summary = summarize_players(df)
 
-summary = df.groupby(
-    "player_id", as_index=False
-).agg(
-    Player=("player_display_name", "last"),
-    Team=("team", "last"),
-    Position=("position", "last"),
-    Games=("week", "size"),
-    Touchdowns=("touchdowns", "sum"),
-    TD_Games=("scored_td", "sum"),
-    Carries=("carries", "sum"),
-    Targets=("targets", "sum"),
-    Opportunities=("opportunities", "sum")
-)
+metadata = player_metadata(df)
 
-summary["TD Frequency %"] = (
-    summary["TD_Games"] /
-    summary["Games"] * 100
-).round(1)
 
-summary["Opportunities/Game"] = (
-    summary["Opportunities"] /
-    summary["Games"]
-).round(1)
+# GAME MATCHUP RESEARCH CENTER
+
+if page == "Game Matchup Research":
+
+    st.header("Game Matchup Research Center")
+
+    st.caption(
+        "Combined historical player usage, scoring "
+        "frequency, red-zone opportunities and "
+        "opposing defensive statistics."
+    )
+
+    try:
+
+        with st.spinner(
+            "Loading schedule and play-by-play data..."
+        ):
+
+            schedule = load_schedule(season)
+            pbp = load_play_data(season)
+            plays = build_opportunities(pbp)
+
+    except Exception as error:
+
+        st.error(
+            "Unable to load matchup research data."
+        )
+
+        st.code(str(error))
+        st.stop()
+
+    if schedule.empty or pbp.empty:
+
+        st.warning(
+            "Schedule or play-by-play data is unavailable."
+        )
+
+        st.stop()
+
+    latest_pbp = int(pbp["week"].max())
+
+    st.sidebar.metric(
+        "Latest Play-by-Play",
+        f"Week {latest_pbp}"
+    )
+
+    weeks = sorted(
+        schedule["week"].unique()
+    )
+
+    upcoming = schedule[
+        schedule["home_score"].isna() |
+        schedule["away_score"].isna()
+    ]
+
+    default_week = (
+        upcoming["week"].min()
+        if not upcoming.empty
+        else weeks[-1]
+    )
+
+    selected_week = st.selectbox(
+        "Select NFL Week",
+        weeks,
+        index=weeks.index(default_week)
+    )
+
+    week_games = schedule[
+        schedule["week"] == selected_week
+    ].copy()
+
+    week_games["Matchup"] = (
+        week_games["away_team"] +
+        " @ " +
+        week_games["home_team"] +
+        " | " +
+        week_games["gameday"].astype(str)
+    )
+
+    selected_game = st.selectbox(
+        "Select Game",
+        week_games["Matchup"].tolist()
+    )
+
+    game = week_games[
+        week_games["Matchup"] == selected_game
+    ].iloc[0]
+
+    away = game["away_team"]
+    home = game["home_team"]
+
+    recent_weeks = st.slider(
+        "Recent Weeks to Analyze",
+        1,
+        10,
+        5
+    )
+
+    positions = st.multiselect(
+        "Positions",
+        POSITIONS,
+        default=["RB", "WR", "TE"]
+    )
+
+    if not positions:
+        st.warning("Select at least one position.")
+        st.stop()
+
+    # Only use information recorded before
+    # the selected game week.
+
+    historical = df[
+        df["week"] < selected_week
+    ].copy()
+
+    historical_pbp = pbp[
+        pbp["week"] < selected_week
+    ].copy()
+
+    historical_plays = plays[
+        plays["week"] < selected_week
+    ].copy()
+
+    if historical.empty:
+
+        st.warning(
+            "No earlier player data is available "
+            "for this selected week."
+        )
+
+        st.stop()
+
+    if historical_pbp.empty:
+
+        st.warning(
+            "No earlier play-by-play data is available."
+        )
+
+        st.stop()
+
+    cutoff = min(
+        selected_week - 1,
+        int(historical["week"].max()),
+        int(historical_pbp["week"].max())
+    )
+
+    if cutoff < selected_week - 1:
+
+        st.warning(
+            f"Data is available only through Week {cutoff}. "
+            "The latest completed week may be missing."
+        )
+
+    historical = historical[
+        historical["week"] <= cutoff
+    ]
+
+    historical_pbp = historical_pbp[
+        historical_pbp["week"] <= cutoff
+    ]
+
+    historical_plays = historical_plays[
+        historical_plays["week"] <= cutoff
+    ]
+
+    recent_start = max(
+        1,
+        cutoff - recent_weeks + 1
+    )
+
+    recent_data = historical[
+        historical["week"] >= recent_start
+    ].copy()
+
+    recent_pbp = historical_pbp[
+        historical_pbp["week"] >= recent_start
+    ].copy()
+
+    recent_plays = historical_plays[
+        historical_plays["week"] >= recent_start
+    ].copy()
+
+    game_metadata = player_metadata(
+        historical
+    )
+
+    season_stats = summarize_players(
+        historical
+    )
+
+    season_stats = season_stats[
+        season_stats["Team"].isin([away, home]) &
+        season_stats["Position"].isin(positions)
+    ].copy()
+
+    recent_stats = summarize_players(
+        recent_data
+    )
+
+    recent_stats = recent_stats[
+        [
+            "player_id",
+            "Games",
+            "Touchdowns",
+            "TD Frequency %",
+            "Opportunities/Game",
+            "Carries/Game",
+            "Targets/Game"
+        ]
+    ].rename(
+        columns={
+            "Games": "Recent Games",
+            "Touchdowns": "Recent TDs",
+            "TD Frequency %": "Recent TD Frequency %",
+            "Opportunities/Game": "Recent Opportunities/Game",
+            "Carries/Game": "Recent Carries/Game",
+            "Targets/Game": "Recent Targets/Game"
+        }
+    )
+
+    matchup = season_stats.merge(
+        recent_stats,
+        on="player_id",
+        how="left"
+    )
+
+    rz = recent_plays.groupby(
+        ["player_id", "posteam"],
+        as_index=False
+    ).agg(
+        Red_Zone_Carries=("rz_carry", "sum"),
+        Red_Zone_Targets=("rz_target", "sum"),
+        Goal_Line_Carries=("goal_carry", "sum"),
+        Goal_Line_Targets=("goal_target", "sum"),
+        Red_Zone_Opportunities=("rz_opportunity", "sum")
+    )
+
+    rz = rz.rename(
+        columns={"posteam": "Team"}
+    )
+
+    matchup = matchup.merge(
+        rz,
+        on=["player_id", "Team"],
+        how="left"
+    )
+
+    rz_columns = [
+        "Red_Zone_Carries",
+        "Red_Zone_Targets",
+        "Goal_Line_Carries",
+        "Goal_Line_Targets",
+        "Red_Zone_Opportunities"
+    ]
+
+    matchup[rz_columns] = (
+        matchup[rz_columns].fillna(0)
+    )
+
+    matchup["Opponent"] = matchup["Team"].map(
+        {
+            away: home,
+            home: away
+        }
+    )
+
+    defensive_frames = []
+
+    for pos in positions:
+
+        report = defensive_report(
+            recent_plays,
+            recent_pbp,
+            game_metadata,
+            position=pos
+        )
+
+        report["Position"] = pos
+
+        defensive_frames.append(report)
+
+    opponent_stats = pd.concat(
+        defensive_frames,
+        ignore_index=True
+    )
+
+    opponent_stats = opponent_stats.rename(
+        columns={
+            "Defense": "Opponent",
+            "TDs Allowed/Game":
+                "Opponent Position TDs Allowed/Game",
+            "Red Zone Allowed/Game":
+                "Opponent Position RZ Allowed/Game"
+        }
+    )
+
+    matchup = matchup.merge(
+        opponent_stats[
+            [
+                "Opponent",
+                "Position",
+                "Opponent Position TDs Allowed/Game",
+                "Opponent Position RZ Allowed/Game"
+            ]
+        ],
+        on=["Opponent", "Position"],
+        how="left"
+    )
+
+    st.divider()
+
+    st.subheader(f"{away} @ {home}")
+
+    a, b, c, d = st.columns(4)
+
+    a.metric("NFL Week", selected_week)
+
+    b.metric(
+        "Game Date",
+        str(game["gameday"])
+    )
+
+    c.metric(
+        "Players",
+        len(matchup)
+    )
+
+    d.metric(
+        "Data Through",
+        f"Week {cutoff}"
+    )
+
+    st.caption(
+        f"Recent statistics cover Weeks "
+        f"{recent_start}–{cutoff}."
+    )
+
+    st.warning(
+        "Player teams reflect their latest recorded "
+        "team before the selected week. Current "
+        "rosters, injuries and availability are "
+        "not independently verified."
+    )
+
+    if matchup.empty:
+
+        st.warning(
+            "No matching player records found."
+        )
+
+        st.stop()
+
+    tab1, tab2, tab3, tab4 = st.tabs(
+        [
+            "All Players",
+            away,
+            home,
+            "Defensive Comparison"
+        ]
+    )
+
+    display_columns = [
+        "Player",
+        "Team",
+        "Position",
+        "Opponent",
+        "Games",
+        "Touchdowns",
+        "TD Frequency %",
+        "Recent Games",
+        "Recent TDs",
+        "Recent TD Frequency %",
+        "Recent Opportunities/Game",
+        "Recent Carries/Game",
+        "Recent Targets/Game",
+        "Red_Zone_Carries",
+        "Red_Zone_Targets",
+        "Goal_Line_Carries",
+        "Goal_Line_Targets",
+        "Red_Zone_Opportunities",
+        "Opponent Position TDs Allowed/Game",
+        "Opponent Position RZ Allowed/Game"
+    ]
+
+    with tab1:
+
+        st.subheader(
+            "Combined Player Research"
+        )
+
+        sort_column = st.selectbox(
+            "Sort Players By",
+            [
+                "Red_Zone_Opportunities",
+                "Goal_Line_Carries",
+                "Recent Opportunities/Game",
+                "Recent TD Frequency %",
+                "TD Frequency %",
+                "Touchdowns",
+                "Opponent Position TDs Allowed/Game"
+            ]
+        )
+
+        ranked = matchup.sort_values(
+            sort_column,
+            ascending=False
+        )
+
+        show_table(
+            ranked[display_columns]
+        )
+
+        download_table(
+            ranked[display_columns],
+            f"matchup_{away}_{home}_week_{selected_week}.csv"
+        )
+
+    with tab2:
+
+        st.subheader(
+            f"{away} Offensive Player Research"
+        )
+
+        away_players = matchup[
+            matchup["Team"] == away
+        ].sort_values(
+            "Red_Zone_Opportunities",
+            ascending=False
+        )
+
+        show_table(
+            away_players[display_columns]
+        )
+
+        if not away_players.empty:
+
+            st.subheader(
+                "Recent Red Zone Opportunities"
+            )
+
+            st.bar_chart(
+                away_players.head(15)
+                .set_index("Player")[
+                    [
+                        "Red_Zone_Carries",
+                        "Red_Zone_Targets"
+                    ]
+                ]
+            )
+
+    with tab3:
+
+        st.subheader(
+            f"{home} Offensive Player Research"
+        )
+
+        home_players = matchup[
+            matchup["Team"] == home
+        ].sort_values(
+            "Red_Zone_Opportunities",
+            ascending=False
+        )
+
+        show_table(
+            home_players[display_columns]
+        )
+
+        if not home_players.empty:
+
+            st.subheader(
+                "Recent Red Zone Opportunities"
+            )
+
+            st.bar_chart(
+                home_players.head(15)
+                .set_index("Player")[
+                    [
+                        "Red_Zone_Carries",
+                        "Red_Zone_Targets"
+                    ]
+                ]
+            )
+
+    with tab4:
+
+        st.subheader(
+            "Defensive Comparison by Position"
+        )
+
+        comparison = opponent_stats[
+            opponent_stats["Opponent"].isin(
+                [away, home]
+            )
+        ]
+
+        show_table(
+            comparison[
+                [
+                    "Opponent",
+                    "Position",
+                    "Games",
+                    "Touchdowns_Allowed",
+                    "Red_Zone_Allowed",
+                    "Opponent Position TDs Allowed/Game",
+                    "Opponent Position RZ Allowed/Game"
+                ]
+            ]
+        )
+
+        if not comparison.empty:
+
+            chart = comparison.pivot_table(
+                index="Position",
+                columns="Opponent",
+                values="Opponent Position TDs Allowed/Game"
+            )
+
+            st.bar_chart(chart)
+
+    st.info(
+        "This research combines historical observations. "
+        "Touchdown frequencies are not validated "
+        "probabilities for upcoming games. "
+        "Missing recent statistics remain blank."
+    )
+
+    st.stop()
 
 
 # HISTORICAL BACKTESTING
 
 if page == "Historical Backtesting":
-    st.header("Historical Model Backtesting")
+
+    st.header(
+        "Historical Model Backtesting"
+    )
 
     st.caption(
         "Chronological evaluation of a historical "
@@ -468,7 +1198,9 @@ if page == "Historical Backtesting":
 
     grouped = history.groupby("player_id")
 
-    history["prior_games"] = grouped.cumcount()
+    history["prior_games"] = (
+        grouped.cumcount()
+    )
 
     history["prior_scores"] = (
         grouped["scored_td"].cumsum() -
@@ -489,7 +1221,9 @@ if page == "Historical Backtesting":
 
     minimum = st.slider(
         "Minimum Prior Recorded Games",
-        1, 8, 4
+        1,
+        8,
+        4
     )
 
     test = history[
@@ -498,11 +1232,16 @@ if page == "Historical Backtesting":
     ].copy()
 
     if test.empty:
-        st.warning("Not enough historical observations.")
+
+        st.warning(
+            "Not enough historical observations."
+        )
+
         st.stop()
 
     test["squared_error"] = (
-        test["estimate"] - test["scored_td"]
+        test["estimate"] -
+        test["scored_td"]
     ) ** 2
 
     baseline_error = (
@@ -526,7 +1265,9 @@ if page == "Historical Backtesting":
         f"{baseline_error:.4f}"
     )
 
-    st.subheader("Probability Calibration")
+    st.subheader(
+        "Probability Calibration"
+    )
 
     test["band"] = pd.cut(
         test["estimate"],
@@ -538,7 +1279,8 @@ if page == "Historical Backtesting":
     )
 
     report = test.groupby(
-        "band", observed=True
+        "band",
+        observed=True
     ).agg(
         Observations=("scored_td", "size"),
         Estimated=("estimate", "mean"),
@@ -562,23 +1304,33 @@ if page == "Historical Backtesting":
         report["Actual %"]
     ).round(2)
 
-    show_table(report[[
-        "Probability Band",
-        "Observations",
-        "Estimated %",
-        "Actual %",
-        "Calibration Error"
-    ]])
+    show_table(
+        report[
+            [
+                "Probability Band",
+                "Observations",
+                "Estimated %",
+                "Actual %",
+                "Calibration Error"
+            ]
+        ]
+    )
 
     st.bar_chart(
-        report.set_index("Probability Band")[
+        report.set_index(
+            "Probability Band"
+        )[
             ["Estimated %", "Actual %"]
         ]
     )
 
-    st.subheader("Weekly Model Performance")
+    st.subheader(
+        "Weekly Model Performance"
+    )
 
-    weekly = test.groupby("week").agg(
+    weekly = test.groupby(
+        "week"
+    ).agg(
         Observations=("scored_td", "size"),
         Brier_Score=("squared_error", "mean"),
         Actual_Scoring_Rate=("scored_td", "mean")
@@ -587,20 +1339,21 @@ if page == "Historical Backtesting":
     show_table(weekly)
 
     st.line_chart(
-        weekly.set_index("week")["Brier_Score"]
+        weekly.set_index("week")[
+            "Brier_Score"
+        ]
     )
 
     st.info(
-        "Lower Brier scores indicate better probability "
-        "accuracy. Calibration compares estimated "
-        "probabilities with observed outcomes."
+        "Lower Brier scores indicate better "
+        "probability accuracy."
     )
 
     st.warning(
         "This baseline uses recorded player games only. "
-        "It does not account for future availability, "
-        "injuries, upcoming opponents or sportsbook odds. "
-        "It is not evidence of a profitable betting model."
+        "It does not account for injuries, availability, "
+        "upcoming opponents or sportsbook odds. "
+        "It is not evidence of profitable betting."
     )
 
     download_table(
@@ -614,16 +1367,40 @@ if page == "Historical Backtesting":
 # DASHBOARD
 
 if page == "Dashboard":
-    st.header(f"{season} NFL Research Dashboard")
+
+    st.header(
+        f"{season} NFL Research Dashboard"
+    )
 
     a, b, c, d = st.columns(4)
 
-    a.metric("Players", len(summary))
-    b.metric("Teams", df["team"].nunique())
-    c.metric("Latest Week", latest_week)
-    d.metric("Data Status", "Connected")
+    a.metric(
+        "Players",
+        df["player_id"].nunique()
+    )
 
-    st.success("NFL player statistics loaded.")
+    b.metric(
+        "Teams",
+        df["team"].nunique()
+    )
+
+    c.metric(
+        "Latest Week",
+        latest_week
+    )
+
+    d.metric(
+        "Data Status",
+        "Connected"
+    )
+
+    st.success(
+        "Historical NFL player statistics loaded."
+    )
+
+    st.subheader(
+        "Season Touchdown Statistics"
+    )
 
     positions = st.multiselect(
         "Positions",
@@ -638,47 +1415,59 @@ if page == "Dashboard":
         ascending=False
     )
 
-    st.subheader("Season Touchdown Statistics")
-
     show_table(
-        filtered.drop(columns=["player_id"])
+        filtered.drop(
+            columns=["player_id"]
+        )
     )
 
     download_table(
         filtered,
-        f"nfl_stats_{season}.csv"
+        f"player_statistics_{season}.csv"
     )
 
-    st.subheader("Platform Development")
+    st.subheader(
+        "Platform Development"
+    )
 
-    development = pd.DataFrame({
-        "Module": [
-            "NFL Player Statistics",
-            "Recent Performance",
-            "Red Zone Analytics",
-            "Goal Line Analytics",
-            "Defensive Matchups",
-            "Team Opportunity Share",
-            "NFL Schedule",
-            "Historical Backtesting",
-            "Probability Calibration",
-            "Injury Integration",
-            "Performance Tracker"
-        ],
-        "Status": [
-            "Available",
-            "Available",
-            "Available",
-            "Available",
-            "Available",
-            "Available",
-            "New",
-            "Baseline",
-            "Baseline",
-            "Pending",
-            "Pending"
-        ]
-    })
+    development = pd.DataFrame(
+        {
+            "Module": [
+                "Website Dashboard",
+                "NFL Schedule",
+                "NFL Data Collection",
+                "Player Analytics",
+                "Recent Performance",
+                "Red Zone Analysis",
+                "Defensive Matchups",
+                "Team Opportunity Share",
+                "Game Matchup Research",
+                "ATD Calculator",
+                "Historical Backtesting",
+                "Injury Analysis",
+                "Machine Learning",
+                "Performance Tracker",
+                "Live Sportsbook Odds"
+            ],
+            "Status": [
+                "Available",
+                "Available",
+                "Connected",
+                "Available",
+                "Available",
+                "Available",
+                "Available",
+                "Available",
+                "Version 5.0",
+                "Available",
+                "Baseline Available",
+                "Pending",
+                "Pending",
+                "Pending",
+                "Not Connected"
+            ]
+        }
+    )
 
     show_table(development)
 
@@ -686,129 +1475,8 @@ if page == "Dashboard":
 # PLAYER ANALYTICS
 
 elif page == "Player Analytics":
-    st.header("Individual Player Analytics")
 
-    players = summary.sort_values("Player")
-
-    labels = {
-        row["player_id"]:
-        f'{row["Player"]} | {row["Team"]}'
-        for _, row in players.iterrows()
-    }
-
-    player_id = st.selectbox(
-        "Search for a player",
-        list(labels.keys()),
-        format_func=lambda x: labels[x]
-    )
-
-    player = df[
-        df["player_id"] == player_id
-    ].sort_values("week")
-
-    recent = player.tail(5)
-
-    st.subheader(labels[player_id])
-
-    a, b, c, d = st.columns(4)
-
-    a.metric("Recorded Games", len(player))
-
-    b.metric(
-        "Total TDs",
-        int(player["touchdowns"].sum())
-    )
-
-    c.metric(
-        "Historical TD Frequency",
-        f'{player["scored_td"].mean()*100:.1f}%'
-    )
-
-    d.metric(
-        "Last 5 TD Frequency",
-        f'{recent["scored_td"].mean()*100:.1f}%'
-    )
-
-    st.subheader("Weekly Offensive Opportunities")
-
-    st.line_chart(
-        player.set_index("week")[
-            ["carries", "targets"]
-        ]
-    )
-
-    st.subheader("Weekly Touchdowns")
-
-    st.bar_chart(
-        player.set_index("week")["touchdowns"]
-    )
-
-    show_table(player[[
-        "week",
-        "team",
-        "carries",
-        "targets",
-        "receptions",
-        "rushing_yards",
-        "receiving_yards",
-        "touchdowns"
-    ]].sort_values(
-        "week", ascending=False
-    ))
-
-
-# RECENT PERFORMANCE
-
-elif page == "Recent Performance":
-    st.header("Recent Player Usage Trends")
-
-    games = st.slider(
-        "Recent Recorded Games",
-        3, 10, 5
-    )
-
-    recent = (
-        df.sort_values("week")
-        .groupby("player_id")
-        .tail(games)
-    )
-
-    trends = recent.groupby(
-        "player_id", as_index=False
-    ).agg(
-        Player=("player_display_name", "last"),
-        Team=("team", "last"),
-        Position=("position", "last"),
-        Games=("week", "size"),
-        Touchdowns=("touchdowns", "sum"),
-        Carries=("carries", "sum"),
-        Targets=("targets", "sum"),
-        TD_Games=("scored_td", "sum"),
-        Recent_Usage=("opportunities", "mean")
-    )
-
-    trends = trends.merge(
-        summary[[
-            "player_id",
-            "Opportunities/Game"
-        ]],
-        on="player_id",
-        how="left"
-    )
-
-    trends["Usage Change"] = (
-        trends["Recent_Usage"] -
-        trends["Opportunities/Game"]
-    ).round(2)
-
-    trends["Recent_Usage"] = (
-        trends["Recent_Usage"].round(2)
-    )
-
-    trends["TD Frequency %"] = (
-        trends["TD_Games"] /
-        trends["Games"] * 100
-    ).round(1)
+    st.header("Player Analytics")
 
     positions = st.multiselect(
         "Positions",
@@ -816,116 +1484,312 @@ elif page == "Recent Performance":
         default=["RB", "WR", "TE"]
     )
 
-    trends = trends[
-        trends["Position"].isin(positions)
-    ]
+    teams = sorted(
+        summary["Team"].dropna().unique()
+    )
+
+    selected_teams = st.multiselect(
+        "Teams",
+        teams,
+        default=[]
+    )
+
+    minimum_games = st.slider(
+        "Minimum Recorded Games",
+        1,
+        max(2, int(summary["Games"].max())),
+        1
+    )
+
+    filtered = summary[
+        summary["Position"].isin(positions) &
+        (summary["Games"] >= minimum_games)
+    ].copy()
+
+    if selected_teams:
+
+        filtered = filtered[
+            filtered["Team"].isin(selected_teams)
+        ]
+
+    search = st.text_input(
+        "Search Player Name"
+    )
+
+    if search:
+
+        filtered = filtered[
+            filtered["Player"].str.contains(
+                search,
+                case=False,
+                na=False,
+                regex=False
+            )
+        ]
+
+    sort_by = st.selectbox(
+        "Sort By",
+        [
+            "Touchdowns",
+            "TD Frequency %",
+            "Opportunities/Game",
+            "Carries/Game",
+            "Targets/Game"
+        ]
+    )
+
+    filtered = filtered.sort_values(
+        sort_by,
+        ascending=False
+    )
 
     show_table(
-        trends.drop(columns=["player_id"])
-        .sort_values(
-            "Usage Change",
-            ascending=False
+        filtered.drop(
+            columns=["player_id"]
         )
     )
 
-    st.caption(
-        "Recent usage compared with season-average usage."
-    )
+    if not filtered.empty:
+
+        player_ids = filtered[
+            "player_id"
+        ].tolist()
+
+        player_names = filtered.set_index(
+            "player_id"
+        )["Player"].to_dict()
+
+        player_id = st.selectbox(
+            "Select Player for Detailed Analysis",
+            player_ids,
+            format_func=lambda x: player_names[x]
+        )
+
+        player = df[
+            df["player_id"] == player_id
+        ].sort_values("week")
+
+        st.subheader(
+            player_names[player_id]
+        )
+
+        a, b, c = st.columns(3)
+
+        a.metric(
+            "Season Touchdowns",
+            int(player["touchdowns"].sum())
+        )
+
+        b.metric(
+            "TD Frequency",
+            f'{player["scored_td"].mean() * 100:.1f}%'
+        )
+
+        c.metric(
+            "Opportunities/Game",
+            f'{player["opportunities"].mean():.1f}'
+        )
+
+        show_table(
+            player[
+                [
+                    "week",
+                    "team",
+                    "carries",
+                    "targets",
+                    "receptions",
+                    "rushing_yards",
+                    "receiving_yards",
+                    "touchdowns",
+                    "opportunities"
+                ]
+            ]
+        )
+
+        st.subheader(
+            "Weekly Opportunities"
+        )
+
+        st.line_chart(
+            player.set_index("week")[
+                ["carries", "targets"]
+            ]
+        )
+
+        st.subheader(
+            "Weekly Touchdowns"
+        )
+
+        st.bar_chart(
+            player.set_index("week")[
+                "touchdowns"
+            ]
+        )
 
     download_table(
-        trends,
+        filtered,
+        f"player_analytics_{season}.csv"
+    )
+
+
+# RECENT PERFORMANCE
+
+elif page == "Recent Performance":
+
+    st.header("Recent Player Performance")
+
+    weeks = st.slider(
+        "Weeks to Analyze",
+        1,
+        max(2, latest_week),
+        min(5, latest_week)
+    )
+
+    start_week = max(
+        1,
+        latest_week - weeks + 1
+    )
+
+    recent = df[
+        df["week"] >= start_week
+    ]
+
+    recent_summary = summarize_players(
+        recent
+    )
+
+    positions = st.multiselect(
+        "Positions",
+        POSITIONS,
+        default=["RB", "WR", "TE"]
+    )
+
+    recent_summary = recent_summary[
+        recent_summary["Position"].isin(
+            positions
+        )
+    ]
+
+    sort_by = st.selectbox(
+        "Sort By",
+        [
+            "Touchdowns",
+            "TD Frequency %",
+            "Opportunities/Game",
+            "Carries/Game",
+            "Targets/Game"
+        ]
+    )
+
+    recent_summary = recent_summary.sort_values(
+        sort_by,
+        ascending=False
+    )
+
+    st.caption(
+        f"Weeks {start_week}–{latest_week}"
+    )
+
+    show_table(
+        recent_summary.drop(
+            columns=["player_id"]
+        )
+    )
+
+    if not recent_summary.empty:
+
+        st.subheader(
+            "Recent Touchdown Leaders"
+        )
+
+        st.bar_chart(
+            recent_summary.head(15)
+            .set_index("Player")[
+                "Touchdowns"
+            ]
+        )
+
+    download_table(
+        recent_summary,
         f"recent_performance_{season}.csv"
     )
 
 
-# ADVANCED PLAY-BY-PLAY MODULES
+# PLAY-BY-PLAY MODULES
 
 else:
+
     try:
+
         with st.spinner(
             "Loading NFL play-by-play data..."
         ):
+
             pbp = load_play_data(season)
             plays = build_opportunities(pbp)
 
     except Exception as error:
-        st.error("Unable to load play-by-play data.")
+
+        st.error(
+            "Unable to load play-by-play data."
+        )
+
         st.code(str(error))
         st.stop()
 
-    if plays.empty:
-        st.warning("No play-by-play data available.")
+    if pbp.empty:
+
+        st.warning(
+            "No play-by-play data available."
+        )
+
         st.stop()
 
-    pbp_week = int(plays["week"].max())
+    st.success(
+        "Play-by-play data connected."
+    )
+
+    latest_pbp = int(
+        pbp["week"].max()
+    )
 
     st.sidebar.metric(
         "Latest Play-by-Play",
-        f"Week {pbp_week}"
+        f"Week {latest_pbp}"
     )
 
-    last_date = pd.to_datetime(
-        pbp["game_date"],
-        errors="coerce"
-    ).max()
+    weeks = st.slider(
+        "Weeks to Analyze",
+        1,
+        max(2, latest_pbp),
+        min(5, latest_pbp)
+    )
 
-    if pd.notna(last_date):
-        st.sidebar.caption(
-            f"Latest recorded game: {last_date.date()}"
-        )
+    start_week = max(
+        1,
+        latest_pbp - weeks + 1
+    )
 
-    if pbp_week != latest_week:
-        st.warning(
-            "Player and play-by-play data cover "
-            "different latest weeks."
-        )
-
-    st.success("Play-by-play data connected.")
-
-    if pbp_week > 1:
-        weeks = st.slider(
-            "Weeks to Analyze",
-            1,
-            pbp_week,
-            min(5, pbp_week)
-        )
-    else:
-        weeks = 1
-
-    selected = plays[
-        plays["week"] > pbp_week - weeks
+    recent_plays = plays[
+        plays["week"] >= start_week
     ].copy()
+
+    recent_pbp = pbp[
+        pbp["week"] >= start_week
+    ].copy()
+
+    st.caption(
+        f"Analyzing Weeks "
+        f"{start_week}–{latest_pbp}"
+    )
 
 
     # RED ZONE REPORT
 
     if page == "Red Zone Report":
-        st.header("Red Zone and Goal Line Report")
 
-        rz = selected.groupby(
-            "player_id", as_index=False
-        ).agg(
-            Games=("game_id", "nunique"),
-            Opportunities=("opportunity", "sum"),
-            Red_Zone_Carries=("rz_carry", "sum"),
-            Red_Zone_Targets=("rz_target", "sum"),
-            Goal_Line_Carries=("goal_carry", "sum"),
-            Goal_Line_Targets=("goal_target", "sum"),
-            Red_Zone_Opportunities=(
-                "rz_opportunity", "sum"
-            ),
-            Touchdowns=("td", "sum")
-        )
-
-        rz = rz.merge(
-            summary[[
-                "player_id",
-                "Player",
-                "Team",
-                "Position"
-            ]],
-            on="player_id",
-            how="inner"
+        st.header(
+            "Red Zone and Goal Line Report"
         )
 
         positions = st.multiselect(
@@ -934,28 +1798,73 @@ else:
             default=["RB", "WR", "TE"]
         )
 
-        rz = rz[
-            rz["Position"].isin(positions)
-        ].sort_values(
+        report = recent_plays.groupby(
+            ["player_id", "posteam"],
+            as_index=False
+        ).agg(
+            Games=("game_id", "nunique"),
+            Opportunities=("opportunity", "sum"),
+            Red_Zone_Carries=("rz_carry", "sum"),
+            Red_Zone_Targets=("rz_target", "sum"),
+            Goal_Line_Carries=("goal_carry", "sum"),
+            Goal_Line_Targets=("goal_target", "sum"),
+            Red_Zone_Opportunities=("rz_opportunity", "sum"),
+            Touchdowns=("td", "sum")
+        )
+
+        report = report.merge(
+            metadata[
+                [
+                    "player_id",
+                    "Player",
+                    "Position"
+                ]
+            ],
+            on="player_id",
+            how="left"
+        )
+
+        report = report.rename(
+            columns={"posteam": "Team"}
+        )
+
+        report = report[
+            report["Position"].isin(
+                positions
+            )
+        ]
+
+        report = report.sort_values(
             "Red_Zone_Opportunities",
             ascending=False
         )
 
         a, b, c = st.columns(3)
 
-        a.metric("Players", len(rz))
+        a.metric(
+            "Players",
+            report["player_id"].nunique()
+        )
 
         b.metric(
             "Red Zone Opportunities",
-            int(rz["Red_Zone_Opportunities"].sum())
+            int(
+                report[
+                    "Red_Zone_Opportunities"
+                ].sum()
+            )
         )
 
         c.metric(
             "Goal Line Carries",
-            int(rz["Goal_Line_Carries"].sum())
+            int(
+                report[
+                    "Goal_Line_Carries"
+                ].sum()
+            )
         )
 
-        show_table(rz[[
+        columns = [
             "Player",
             "Team",
             "Position",
@@ -967,12 +1876,25 @@ else:
             "Goal_Line_Targets",
             "Red_Zone_Opportunities",
             "Touchdowns"
-        ]])
+        ]
 
-        download_table(
-            rz,
-            f"red_zone_{season}.csv"
-        )
+        show_table(report[columns])
+
+        if not report.empty:
+
+            st.subheader(
+                "Red Zone Opportunity Leaders"
+            )
+
+            st.bar_chart(
+                report.head(15)
+                .set_index("Player")[
+                    [
+                        "Red_Zone_Carries",
+                        "Red_Zone_Targets"
+                    ]
+                ]
+            )
 
         st.caption(
             "Red zone: opponent's 20-yard line or closer. "
@@ -980,97 +1902,79 @@ else:
             "Games counts games with recorded opportunities."
         )
 
+        download_table(
+            report,
+            f"red_zone_report_{season}.csv"
+        )
+
 
     # DEFENSIVE MATCHUPS
 
     elif page == "Defensive Matchups":
-        st.header("Defensive Matchup Statistics")
 
-        defense = selected.merge(
-            summary[["player_id", "Position"]],
-            on="player_id",
-            how="left"
+        st.header(
+            "Defensive Matchup Statistics"
         )
 
         position = st.selectbox(
             "Offensive Position",
-            ["All", "RB", "WR", "TE", "QB", "FB"]
+            ["All"] + POSITIONS
         )
 
-        games = (
-            pbp[
-                pbp["week"] > pbp_week - weeks
-            ]
-            .groupby("defteam")["game_id"]
-            .nunique()
-            .rename("Games")
-        )
-
-        if position != "All":
-            defense = defense[
-                defense["Position"] == position
-            ]
-
-        report = defense.groupby(
-            "defteam"
-        ).agg(
-            Touchdowns_Allowed=("td", "sum"),
-            Opportunities_Allowed=(
-                "opportunity", "sum"
-            ),
-            Red_Zone_Allowed=(
-                "rz_opportunity", "sum"
-            )
-        )
-
-        report = report.reindex(
-            games.index,
-            fill_value=0
-        ).join(games)
-
-        report["TDs Allowed/Game"] = (
-            report["Touchdowns_Allowed"] /
-            report["Games"]
-        ).round(2)
-
-        report["Red Zone Allowed/Game"] = (
-            report["Red_Zone_Allowed"] /
-            report["Games"]
-        ).round(2)
-
-        report = report.reset_index().rename(
-            columns={"defteam": "Defense"}
-        )
-
-        report = report.sort_values(
-            "TDs Allowed/Game",
-            ascending=False
+        report = defensive_report(
+            recent_plays,
+            recent_pbp,
+            metadata,
+            position
         )
 
         show_table(report)
+
+        if not report.empty:
+
+            st.subheader(
+                "Touchdowns Allowed Per Game"
+            )
+
+            st.bar_chart(
+                report.set_index("Defense")[
+                    "TDs Allowed/Game"
+                ]
+            )
+
+        st.caption(
+            "Games include all recorded defensive "
+            "games in the selected period, including "
+            "games with zero touchdowns allowed "
+            "to the selected position."
+        )
 
         download_table(
             report,
             f"defensive_matchups_{season}.csv"
         )
 
-        st.caption(
-            "Historical rushing and receiving "
-            "touchdowns allowed by defense."
-        )
-
 
     # TEAM OPPORTUNITY SHARE
 
     elif page == "Team Opportunity Share":
-        st.header("Team Offensive Opportunity Share")
+
+        st.header(
+            "Team Offensive Opportunity Share"
+        )
 
         teams = sorted(
-            selected["posteam"].dropna().unique()
+            recent_plays[
+                "posteam"
+            ].dropna().unique()
         )
 
         if not teams:
-            st.warning("No team data available.")
+
+            st.warning(
+                "No team opportunity data available."
+            )
+
             st.stop()
 
         team = st.selectbox(
@@ -1078,18 +1982,13 @@ else:
             teams
         )
 
-        team_plays = selected[
-            selected["posteam"] == team
+        team_plays = recent_plays[
+            recent_plays["posteam"] == team
         ]
 
-        total = team_plays["opportunity"].sum()
-
-        rz_total = (
-            team_plays["rz_opportunity"].sum()
-        )
-
         share = team_plays.groupby(
-            "player_id", as_index=False
+            "player_id",
+            as_index=False
         ).agg(
             Opportunities=("opportunity", "sum"),
             Red_Zone=("rz_opportunity", "sum"),
@@ -1098,14 +1997,24 @@ else:
         )
 
         share = share.merge(
-            summary[[
-                "player_id",
-                "Player",
-                "Position"
-            ]],
+            metadata[
+                [
+                    "player_id",
+                    "Player",
+                    "Position"
+                ]
+            ],
             on="player_id",
             how="left"
         )
+
+        total = share[
+            "Opportunities"
+        ].sum()
+
+        rz_total = share[
+            "Red_Zone"
+        ].sum()
 
         share["Opportunity Share %"] = (
             share["Opportunities"] /
@@ -1122,7 +2031,39 @@ else:
             ascending=False
         )
 
-        show_table(share.drop(columns=["player_id"]))
+        columns = [
+            "Player",
+            "Position",
+            "Opportunities",
+            "Red_Zone",
+            "Goal_Line_Carries",
+            "Touchdowns",
+            "Opportunity Share %",
+            "Red Zone Share %"
+        ]
+
+        show_table(share[columns])
+
+        if not share.empty:
+
+            st.subheader(
+                "Team Opportunity Distribution"
+            )
+
+            chart = share.copy()
+
+            chart["Player"] = chart[
+                "Player"
+            ].fillna(
+                chart["player_id"]
+            )
+
+            st.bar_chart(
+                chart.head(15)
+                .set_index("Player")[
+                    "Opportunity Share %"
+                ]
+            )
 
         download_table(
             share,
@@ -1138,6 +2079,6 @@ else:
 st.divider()
 
 st.caption(
-    "TD Edge Analytics | Version 4.0 | "
+    "TD Edge Analytics | Version 5.0 | "
     "NFLverse public data | Historical research only."
 )
