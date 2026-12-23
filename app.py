@@ -1,4 +1,3 @@
-
 import streamlit as st
 import pandas as pd
 import requests
@@ -23,7 +22,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.title("🏈 TD EDGE ANALYTICS")
-st.caption("NFL Touchdown Intelligence | Version 3.1")
+st.caption("NFL Touchdown Intelligence | Version 4.0")
 
 BASE = (
     "https://github.com/nflverse/"
@@ -35,41 +34,27 @@ POSITIONS = ["QB", "RB", "WR", "TE", "FB"]
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def download_data(path, columns=None):
-
-    response = requests.get(
-        BASE + path,
-        timeout=120
-    )
-
+    response = requests.get(BASE + path, timeout=120)
     response.raise_for_status()
 
-    file = pq.ParquetFile(
-        BytesIO(response.content)
-    )
-
-    available = file.schema_arrow.names
+    file = pq.ParquetFile(BytesIO(response.content))
 
     if columns is not None:
-
         missing = [
             c for c in columns
-            if c not in available
+            if c not in file.schema_arrow.names
         ]
 
         if missing:
             raise ValueError(
-                "Unavailable data fields: "
-                + ", ".join(missing)
+                "Unavailable fields: " + ", ".join(missing)
             )
 
-    return file.read(
-        columns=columns
-    ).to_pandas()
+    return file.read(columns=columns).to_pandas()
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_player_data(season):
-
     df = download_data(
         f"stats_player/stats_player_week_{season}.parquet"
     )
@@ -90,15 +75,12 @@ def load_player_data(season):
     ]
 
     for col in numeric:
-
         df[col] = pd.to_numeric(
-            df[col],
-            errors="coerce"
+            df[col], errors="coerce"
         ).fillna(0)
 
     df["touchdowns"] = (
-        df["rushing_tds"] +
-        df["receiving_tds"]
+        df["rushing_tds"] + df["receiving_tds"]
     )
 
     df["scored_td"] = (
@@ -114,7 +96,6 @@ def load_player_data(season):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_play_data(season):
-
     columns = [
         "game_id",
         "game_date",
@@ -137,17 +118,14 @@ def load_play_data(season):
         columns=columns
     )
 
-    df = df[
+    return df[
         (df["season_type"] == "REG") &
         (df["play_type"].isin(["run", "pass"]))
     ].copy()
 
-    return df
-
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def build_opportunities(pbp):
-
     rush = pbp[
         (pbp["rush_attempt"] == 1) &
         pbp["rusher_player_id"].notna()
@@ -163,16 +141,10 @@ def build_opportunities(pbp):
         pbp["receiver_player_id"].notna()
     ].copy()
 
-    receiving["player_id"] = (
-        receiving["receiver_player_id"]
-    )
-
+    receiving["player_id"] = receiving["receiver_player_id"]
     receiving["carry"] = 0
     receiving["target"] = 1
-
-    receiving["td"] = (
-        receiving["pass_touchdown"].fillna(0)
-    )
+    receiving["td"] = receiving["pass_touchdown"].fillna(0)
 
     keep = [
         "player_id",
@@ -215,19 +187,46 @@ def build_opportunities(pbp):
     ).astype(int)
 
     plays["rz_opportunity"] = (
-        plays["rz_carry"] +
-        plays["rz_target"]
+        plays["rz_carry"] + plays["rz_target"]
     )
 
     return plays
 
 
-def show_table(df):
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_schedule(season):
+    url = (
+        "https://raw.githubusercontent.com/"
+        "nflverse/nfldata/master/data/games.csv"
+    )
 
+    response = requests.get(url, timeout=60)
+    response.raise_for_status()
+
+    schedule = pd.read_csv(BytesIO(response.content))
+
+    schedule = schedule[
+        (schedule["season"] == season) &
+        (schedule["game_type"] == "REG")
+    ].copy()
+
+    return schedule.sort_values(["week", "gameday"])
+
+
+def show_table(df):
     st.dataframe(
         df,
         hide_index=True,
         use_container_width=True
+    )
+
+
+def download_table(df, name):
+    st.download_button(
+        "Download Report",
+        df.to_csv(index=False),
+        file_name=name,
+        mime="text/csv"
     )
 
 
@@ -237,14 +236,15 @@ page = st.sidebar.radio(
     "Select a page",
     [
         "Dashboard",
+        "NFL Schedule",
         "Player Analytics",
         "Recent Performance",
         "Red Zone Report",
         "Defensive Matchups",
         "Team Opportunity Share",
         "ATD Calculator",
-        "Injury Impact",
         "Historical Backtesting",
+        "Injury Impact",
         "Performance Tracker"
     ]
 )
@@ -271,8 +271,74 @@ st.sidebar.caption("Data source: NFLverse")
 st.sidebar.caption("No paid APIs connected.")
 
 
-if page == "ATD Calculator":
+# NFL SCHEDULE
 
+if page == "NFL Schedule":
+    st.header(f"{season} NFL Schedule")
+
+    try:
+        schedule = load_schedule(season)
+
+        if schedule.empty:
+            st.warning("No schedule data available.")
+            st.stop()
+
+        weeks = sorted(schedule["week"].unique())
+
+        unfinished = schedule[
+            schedule["home_score"].isna() &
+            schedule["away_score"].isna()
+        ]
+
+        default_week = (
+            unfinished["week"].min()
+            if not unfinished.empty
+            else weeks[-1]
+        )
+
+        week = st.selectbox(
+            "Select NFL Week",
+            weeks,
+            index=weeks.index(default_week)
+        )
+
+        games = schedule[schedule["week"] == week]
+
+        columns = [
+            "week",
+            "gameday",
+            "gametime",
+            "away_team",
+            "home_team",
+            "away_score",
+            "home_score"
+        ]
+
+        show_table(games[columns])
+
+        st.subheader("Games Without Recorded Final Scores")
+
+        show_table(unfinished[columns])
+
+        st.caption(
+            "Missing scores may indicate future games "
+            "or delayed source updates."
+        )
+
+        download_table(
+            schedule,
+            f"nfl_schedule_{season}.csv"
+        )
+
+    except Exception as error:
+        st.error(f"Schedule unavailable: {error}")
+
+    st.stop()
+
+
+# ODDS CALCULATOR
+
+if page == "ATD Calculator":
     st.header("Anytime Touchdown Calculator")
 
     odds = st.number_input(
@@ -318,31 +384,25 @@ if page == "ATD Calculator":
     st.stop()
 
 
-if page in [
-    "Injury Impact",
-    "Historical Backtesting",
-    "Performance Tracker"
-]:
-
+if page in ["Injury Impact", "Performance Tracker"]:
     st.header(page)
     st.info("This module is pending development.")
     st.stop()
 
 
-try:
+# LOAD PLAYER STATISTICS
 
+try:
     with st.spinner("Loading NFL player statistics..."):
         df = load_player_data(season)
 
 except Exception as error:
-
     st.error("Unable to load player statistics.")
     st.code(str(error))
     st.stop()
 
 
 if df.empty:
-
     st.warning("No player statistics available.")
     st.stop()
 
@@ -384,8 +444,176 @@ summary["Opportunities/Game"] = (
 ).round(1)
 
 
-if page == "Dashboard":
+# HISTORICAL BACKTESTING
 
+if page == "Historical Backtesting":
+    st.header("Historical Model Backtesting")
+
+    st.caption(
+        "Chronological evaluation of a historical "
+        "touchdown-frequency baseline."
+    )
+
+    history = df.groupby(
+        ["player_id", "week"],
+        as_index=False
+    ).agg(
+        scored_td=("scored_td", "max"),
+        position=("position", "last")
+    )
+
+    history = history.sort_values(
+        ["player_id", "week"]
+    )
+
+    grouped = history.groupby("player_id")
+
+    history["prior_games"] = grouped.cumcount()
+
+    history["prior_scores"] = (
+        grouped["scored_td"].cumsum() -
+        history["scored_td"]
+    )
+
+    history["estimate"] = (
+        history["prior_scores"] + 1
+    ) / (
+        history["prior_games"] + 4
+    )
+
+    positions = st.multiselect(
+        "Positions",
+        POSITIONS,
+        default=["RB", "WR", "TE"]
+    )
+
+    minimum = st.slider(
+        "Minimum Prior Recorded Games",
+        1, 8, 4
+    )
+
+    test = history[
+        (history["prior_games"] >= minimum) &
+        history["position"].isin(positions)
+    ].copy()
+
+    if test.empty:
+        st.warning("Not enough historical observations.")
+        st.stop()
+
+    test["squared_error"] = (
+        test["estimate"] - test["scored_td"]
+    ) ** 2
+
+    baseline_error = (
+        (0.25 - test["scored_td"]) ** 2
+    ).mean()
+
+    a, b, c = st.columns(3)
+
+    a.metric(
+        "Historical Observations",
+        len(test)
+    )
+
+    b.metric(
+        "Model Brier Score",
+        f'{test["squared_error"].mean():.4f}'
+    )
+
+    c.metric(
+        "Fixed 25% Baseline",
+        f"{baseline_error:.4f}"
+    )
+
+    st.subheader("Probability Calibration")
+
+    test["band"] = pd.cut(
+        test["estimate"],
+        bins=[
+            0, .1, .2, .3, .4,
+            .5, .6, .7, .8, .9, 1
+        ],
+        include_lowest=True
+    )
+
+    report = test.groupby(
+        "band", observed=True
+    ).agg(
+        Observations=("scored_td", "size"),
+        Estimated=("estimate", "mean"),
+        Actual=("scored_td", "mean")
+    ).reset_index()
+
+    report["Probability Band"] = (
+        report["band"].astype(str)
+    )
+
+    report["Estimated %"] = (
+        report["Estimated"] * 100
+    ).round(2)
+
+    report["Actual %"] = (
+        report["Actual"] * 100
+    ).round(2)
+
+    report["Calibration Error"] = (
+        report["Estimated %"] -
+        report["Actual %"]
+    ).round(2)
+
+    show_table(report[[
+        "Probability Band",
+        "Observations",
+        "Estimated %",
+        "Actual %",
+        "Calibration Error"
+    ]])
+
+    st.bar_chart(
+        report.set_index("Probability Band")[
+            ["Estimated %", "Actual %"]
+        ]
+    )
+
+    st.subheader("Weekly Model Performance")
+
+    weekly = test.groupby("week").agg(
+        Observations=("scored_td", "size"),
+        Brier_Score=("squared_error", "mean"),
+        Actual_Scoring_Rate=("scored_td", "mean")
+    ).reset_index()
+
+    show_table(weekly)
+
+    st.line_chart(
+        weekly.set_index("week")["Brier_Score"]
+    )
+
+    st.info(
+        "Lower Brier scores indicate better probability "
+        "accuracy. Calibration compares estimated "
+        "probabilities with observed outcomes."
+    )
+
+    st.warning(
+        "This baseline uses recorded player games only. "
+        "It does not account for future availability, "
+        "injuries, upcoming opponents or sportsbook odds. "
+        "It is not evidence of a profitable betting model."
+    )
+
+    download_table(
+        test,
+        f"historical_backtest_{season}.csv"
+    )
+
+    st.stop()
+
+
+# DASHBOARD
+
+if page == "Dashboard":
     st.header(f"{season} NFL Research Dashboard")
 
     a, b, c, d = st.columns(4)
@@ -416,16 +644,48 @@ if page == "Dashboard":
         filtered.drop(columns=["player_id"])
     )
 
-    st.download_button(
-        "Download Player Statistics",
-        filtered.to_csv(index=False),
-        file_name=f"nfl_stats_{season}.csv",
-        mime="text/csv"
+    download_table(
+        filtered,
+        f"nfl_stats_{season}.csv"
     )
 
+    st.subheader("Platform Development")
+
+    development = pd.DataFrame({
+        "Module": [
+            "NFL Player Statistics",
+            "Recent Performance",
+            "Red Zone Analytics",
+            "Goal Line Analytics",
+            "Defensive Matchups",
+            "Team Opportunity Share",
+            "NFL Schedule",
+            "Historical Backtesting",
+            "Probability Calibration",
+            "Injury Integration",
+            "Performance Tracker"
+        ],
+        "Status": [
+            "Available",
+            "Available",
+            "Available",
+            "Available",
+            "Available",
+            "Available",
+            "New",
+            "Baseline",
+            "Baseline",
+            "Pending",
+            "Pending"
+        ]
+    })
+
+    show_table(development)
+
+
+# PLAYER ANALYTICS
 
 elif page == "Player Analytics":
-
     st.header("Individual Player Analytics")
 
     players = summary.sort_values("Player")
@@ -483,25 +743,23 @@ elif page == "Player Analytics":
         player.set_index("week")["touchdowns"]
     )
 
-    show_table(
-        player[[
-            "week",
-            "team",
-            "carries",
-            "targets",
-            "receptions",
-            "rushing_yards",
-            "receiving_yards",
-            "touchdowns"
-        ]].sort_values(
-            "week",
-            ascending=False
-        )
-    )
+    show_table(player[[
+        "week",
+        "team",
+        "carries",
+        "targets",
+        "receptions",
+        "rushing_yards",
+        "receiving_yards",
+        "touchdowns"
+    ]].sort_values(
+        "week", ascending=False
+    ))
 
+
+# RECENT PERFORMANCE
 
 elif page == "Recent Performance":
-
     st.header("Recent Player Usage Trends")
 
     games = st.slider(
@@ -571,36 +829,31 @@ elif page == "Recent Performance":
     )
 
     st.caption(
-        "Recent usage compared with "
-        "season-average usage."
+        "Recent usage compared with season-average usage."
+    )
+
+    download_table(
+        trends,
+        f"recent_performance_{season}.csv"
     )
 
 
+# ADVANCED PLAY-BY-PLAY MODULES
+
 else:
-
     try:
-
         with st.spinner(
             "Loading NFL play-by-play data..."
         ):
-
             pbp = load_play_data(season)
             plays = build_opportunities(pbp)
 
     except Exception as error:
-
         st.error("Unable to load play-by-play data.")
         st.code(str(error))
-
-        st.info(
-            "Regular player statistics "
-            "remain available."
-        )
-
         st.stop()
 
     if plays.empty:
-
         st.warning("No play-by-play data available.")
         st.stop()
 
@@ -617,13 +870,11 @@ else:
     ).max()
 
     if pd.notna(last_date):
-
         st.sidebar.caption(
             f"Latest recorded game: {last_date.date()}"
         )
 
     if pbp_week != latest_week:
-
         st.warning(
             "Player and play-by-play data cover "
             "different latest weeks."
@@ -632,16 +883,13 @@ else:
     st.success("Play-by-play data connected.")
 
     if pbp_week > 1:
-
         weeks = st.slider(
             "Weeks to Analyze",
             1,
             pbp_week,
             min(5, pbp_week)
         )
-
     else:
-
         weeks = 1
 
     selected = plays[
@@ -649,8 +897,9 @@ else:
     ].copy()
 
 
-    if page == "Red Zone Report":
+    # RED ZONE REPORT
 
+    if page == "Red Zone Report":
         st.header("Red Zone and Goal Line Report")
 
         rz = selected.groupby(
@@ -687,9 +936,7 @@ else:
 
         rz = rz[
             rz["Position"].isin(positions)
-        ]
-
-        rz = rz.sort_values(
+        ].sort_values(
             "Red_Zone_Opportunities",
             ascending=False
         )
@@ -722,11 +969,9 @@ else:
             "Touchdowns"
         ]])
 
-        st.download_button(
-            "Download Red Zone Report",
-            rz.to_csv(index=False),
-            file_name=f"red_zone_{season}.csv",
-            mime="text/csv"
+        download_table(
+            rz,
+            f"red_zone_{season}.csv"
         )
 
         st.caption(
@@ -736,8 +981,9 @@ else:
         )
 
 
-    elif page == "Defensive Matchups":
+    # DEFENSIVE MATCHUPS
 
+    elif page == "Defensive Matchups":
         st.header("Defensive Matchup Statistics")
 
         defense = selected.merge(
@@ -761,7 +1007,6 @@ else:
         )
 
         if position != "All":
-
             defense = defense[
                 defense["Position"] == position
             ]
@@ -797,11 +1042,16 @@ else:
             columns={"defteam": "Defense"}
         )
 
-        show_table(
-            report.sort_values(
-                "TDs Allowed/Game",
-                ascending=False
-            )
+        report = report.sort_values(
+            "TDs Allowed/Game",
+            ascending=False
+        )
+
+        show_table(report)
+
+        download_table(
+            report,
+            f"defensive_matchups_{season}.csv"
         )
 
         st.caption(
@@ -810,8 +1060,9 @@ else:
         )
 
 
-    elif page == "Team Opportunity Share":
+    # TEAM OPPORTUNITY SHARE
 
+    elif page == "Team Opportunity Share":
         st.header("Team Offensive Opportunity Share")
 
         teams = sorted(
@@ -819,7 +1070,6 @@ else:
         )
 
         if not teams:
-
             st.warning("No team data available.")
             st.stop()
 
@@ -867,12 +1117,16 @@ else:
             max(rz_total, 1) * 100
         ).round(1)
 
-        show_table(
-            share.drop(columns=["player_id"])
-            .sort_values(
-                "Opportunity Share %",
-                ascending=False
-            )
+        share = share.sort_values(
+            "Opportunity Share %",
+            ascending=False
+        )
+
+        show_table(share.drop(columns=["player_id"]))
+
+        download_table(
+            share,
+            f"opportunity_share_{team}_{season}.csv"
         )
 
         st.caption(
@@ -884,7 +1138,6 @@ else:
 st.divider()
 
 st.caption(
-    "TD Edge Analytics | NFLverse public data | "
-    "Historical research only. Historical scoring "
-    "frequency is not a future probability."
+    "TD Edge Analytics | Version 4.0 | "
+    "NFLverse public data | Historical research only."
 )
